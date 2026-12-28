@@ -370,7 +370,8 @@ pub struct PersistHealthStatus {
     pub total_errors: u64,
     /// Consecutive failures since last success.
     pub consecutive_errors: u64,
-    /// Most recent error message, if any.
+    /// Most recent error message, if any. It can name rows, so a caller with
+    /// row limits does not get it.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub last_error: Option<String>,
@@ -398,6 +399,7 @@ impl ReportHandler for GetPersistHealth {
 
     fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
         let health = ctx.persist_health();
+        let read = ctx.req.read_access();
         interval(Duration::from_millis(500))
             .map(move |_tick| {
                 let queued = health.queued.load(Ordering::Relaxed);
@@ -411,13 +413,18 @@ impl ReportHandler for GetPersistHealth {
                     .clone();
                 let trouble = health.trouble();
                 let healthy = consecutive_errors == 0 && trouble.is_none();
+                let has_limits = if read.is_current() {
+                    read.partition().is_some()
+                } else {
+                    read.again().partition().is_some()
+                };
                 let writes_per_second = health.writes_per_second();
                 Arc::new(PersistHealthStatus {
                     queued,
                     total_persisted,
                     total_errors,
                     consecutive_errors,
-                    last_error: last_error.or(trouble),
+                    last_error: last_error.or(trouble).filter(|_| !has_limits),
                     healthy,
                     not_known: health.not_known(),
                     writes_per_second,

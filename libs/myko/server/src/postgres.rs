@@ -21,8 +21,8 @@ use myko::{
     hyphae::{Cell, CellImmutable, CellMutable, Mutable},
     server::{
         CheckedPersistError, CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey,
-        HistoryEvent, HistoryPage, MykoServerContext, NotLoaded, PersistError, PersistHealth,
-        Persister, RevisionGuard,
+        HistoryEvent, HistoryHead, HistoryPage, MykoServerContext, NotLoaded, PersistError,
+        PersistHealth, Persister, RevisionGuard,
     },
     store::StoreRegistry,
     wire::QueryWindow,
@@ -279,25 +279,72 @@ impl PostgresHistoryStore {
             .query(&sql, &[&item_types, &item_id, &limit, &offset])
             .map_err(|e| format!("history query failed: {e}"))?;
         let events = rows
-            .into_iter()
-            .map(|row| {
-                let id: i64 = row.get(0);
-                let created_at: DateTime<Utc> = row.get(1);
-                let event_json: String = row.get(2);
-                let event = MEvent::from_str_trim(&event_json)
-                    .map_err(|e| format!("invalid history event payload for id={id}: {e}"))?;
-                Ok(HistoryEvent {
-                    id,
-                    created_at,
-                    event,
-                })
-            })
+            .iter()
+            .map(history_event_of)
             .collect::<Result<Vec<_>, String>>()?;
         Ok(HistoryPage {
             events,
             total_count,
         })
     }
+
+    /// Read the newest event of one entity and the newest that stored a state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `PostgreSQL` cannot read or decode them.
+    pub fn load_entity_history_head(
+        &self,
+        item_type: &str,
+        item_id: &str,
+    ) -> Result<HistoryHead, String> {
+        let item_types = myko::server::history_storage_types(item_type);
+        let mut client = connect_pg_client(&self.config, "history(entity head)")?;
+        // One look per type from the end of its index. Over all types at once
+        // the server would have to sort the whole history.
+        let newest = |only: &str| {
+            format!(
+                "(SELECT found.* FROM unnest($1::text[]) AS kind(name) CROSS JOIN LATERAL ( \
+                   SELECT id, created_at, event::text, change_type FROM {} \
+                   WHERE item_type = kind.name AND item_id = $2 {only} ORDER BY id DESC LIMIT 1 \
+                 ) AS found ORDER BY found.id DESC LIMIT 1)",
+                qi(&self.config.table)
+            )
+        };
+        let sql = format!(
+            "{} UNION ALL {}",
+            newest(""),
+            newest("AND change_type = 'SET'")
+        );
+        let rows = client
+            .query(&sql, &[&item_types, &item_id])
+            .map_err(|e| format!("history query failed: {e}"))?;
+        let mut head = HistoryHead::default();
+        for row in &rows {
+            let event = history_event_of(row)?;
+            let change_type: String = row.get(3);
+            if change_type == "SET" {
+                head.state = Some(event.clone());
+            }
+            if head.last.as_ref().is_none_or(|last| last.id < event.id) {
+                head.last = Some(event);
+            }
+        }
+        Ok(head)
+    }
+}
+
+fn history_event_of(row: &postgres::Row) -> Result<HistoryEvent, String> {
+    let id: i64 = row.get(0);
+    let created_at: DateTime<Utc> = row.get(1);
+    let event_json: String = row.get(2);
+    let event = MEvent::from_str_trim(&event_json)
+        .map_err(|e| format!("invalid history event payload for id={id}: {e}"))?;
+    Ok(HistoryEvent {
+        id,
+        created_at,
+        event,
+    })
 }
 
 /// `HistoryReplayProvider` backed by `PostgresHistoryStore`.
@@ -413,6 +460,11 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
             &key.item_id,
             window,
         )
+    }
+
+    fn entity_history_head(&self, key: &HistoryEntityKey) -> Result<HistoryHead, String> {
+        PostgresHistoryStore::new(self.config.clone())?
+            .load_entity_history_head(&key.item_type, &key.item_id)
     }
 
     fn replay_to_store(

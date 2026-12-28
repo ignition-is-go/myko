@@ -83,22 +83,21 @@ impl HistoryReplayProvider for MemoryHistory {
     ) -> Result<HistoryPage, String> {
         let kinds = history_storage_types(&key.item_type);
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        let of_row: Vec<HistoryEvent> = events
+        let of_row: Vec<&HistoryEvent> = events
             .iter()
             .rev()
             .filter(|event| {
                 kinds.iter().any(|kind| **kind == *event.event.item_type)
                     && id_of(&event.event.item) == Some(&*key.item_id)
             })
-            .cloned()
             .collect();
-        drop(events);
         Ok(HistoryPage {
             total_count: of_row.len(),
             events: of_row
                 .into_iter()
                 .skip(window.offset)
                 .take(window.limit)
+                .cloned()
                 .collect(),
         })
     }

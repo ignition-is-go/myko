@@ -11,9 +11,9 @@ use myko::{
     identity::UserId,
     item::ItemParseFn,
     server::{
-        CommittedHistoryEvent, HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryPage,
-        HistoryReplayProvider, HistorySubscription, TransactionChange, TransactionHistory,
-        UserTransaction, history_storage_types,
+        CommittedHistoryEvent, HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryHead,
+        HistoryPage, HistoryReplayProvider, HistorySubscription, TransactionChange,
+        TransactionHistory, UserTransaction, history_storage_types,
     },
     store::StoreRegistry,
     wire::{MEvent, QueryWindow},
@@ -318,6 +318,32 @@ impl Reading<'_> {
         })
     }
 
+    fn head(&mut self, key: &HistoryEntityKey) -> Result<HistoryHead, String> {
+        let (mut last, mut state) = (None, None);
+        for ty in history_storage_types(&key.item_type) {
+            self.view.changes(&ty, &key.item_id, 0, u64::MAX, |place| {
+                let found = Some((place.number, ty.clone()));
+                last = last.take().max(found.clone());
+                if !place.removal {
+                    state = state.take().max(found);
+                }
+                Ok(place.removal)
+            })?;
+        }
+        let mut read = |found: Option<(u64, String)>| {
+            found
+                .map(|(number, ty)| {
+                    let ty = self.ty(&ty)?;
+                    self.event(&ty, &key.item_id, number).map(history_event)
+                })
+                .transpose()
+        };
+        Ok(HistoryHead {
+            last: read(last)?,
+            state: read(state)?,
+        })
+    }
+
     /// Every row that one of `parsers` reads as it was at the time `until`, in
     /// milliseconds. The log counts the others.
     fn replay(
@@ -534,6 +560,11 @@ impl HistoryReplayProvider for Provider {
         let (key, window) = (key.clone(), window.clone());
         self.reads
             .read(move |history| history.read()?.page(&key, &window))
+    }
+
+    fn entity_history_head(&self, key: &HistoryEntityKey) -> Result<HistoryHead, String> {
+        let key = key.clone();
+        self.reads.read(move |history| history.read()?.head(&key))
     }
 
     fn replay_to_store(

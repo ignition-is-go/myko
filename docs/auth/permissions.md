@@ -453,14 +453,30 @@ build it is the way to read rows. `ctx.query_context.registry()` in
 
 A search report keeps the ids that it found when it was opened. An id leaves
 the answer while the reader may not read its row. Rows that start to match
-later are not added. A traversal report walks again when an edge changes, and
-when an edge or a node can have come into the reader's reach or left it.
+later are not added. A traversal report walks again when an edge changes at a
+node that it reached, and when an edge or a node that it met can have come into
+the reader's reach or left it. Other writes cost the open answers nothing.
 
 Other built-in answers that name rows follow the same rule. The events of a
 transaction and the rows of an interrupted command are those that the reader
 may read. `Ensure` and `Sync` of an edge type return, count and delete only
 edges that their caller may read. A pair that is taken by an edge out of reach
 is refused, and the refusal does not name the edge.
+
+Some answers tell of a row that the caller may not read, by decision:
+
+- A refused write tells that an edge out of reach takes the pair, or that one
+  keeps a row from being deleted. It names neither.
+- `ExportEntityTree` fails when a row that belongs to the tree is out of the
+  caller's reach, for the present and for the past. The error tells that there
+  is such a row. The other choice is an export that lacks rows and does not say
+  so.
+- `ClientStatus` tells every caller who may ask it whether a client with the
+  given ID is connected. It tells nothing else of the client.
+
+`GetPersistHealth` gives its counts and its state to every caller who may ask.
+The text of the last error can name rows, so it goes only to a caller without
+row limits.
 
 #### Queries that build their own answer
 
@@ -475,9 +491,18 @@ protected. What goes out depends on what the build read.
 This follows later moves, deletes and policy changes, also for a build that
 keeps its rows. What a build reads after it returned counts from then on.
 
-A one-shot read of a query (`exec_query`, `query_snapshot`) gives the rows that
-the build gives, by the same rules. Only a query that builds nothing is
-answered from the stored rows and `test_entity`.
+A one-shot read of a query (`exec_query`, `query_snapshot`) judges the rows that
+the build gives by the same rules, with one difference. A live answer waits
+until a row that a report or the history told of equals the stored one. A
+one-shot read cannot wait. It gives the stored row in its place, when the
+caller may read both. So a row that was written meanwhile is not missing.
+Only a query that builds nothing is answered from the stored rows and
+`test_entity`.
+
+All rows of a one-shot answer are judged with the rights in force when the last
+of them was judged. When the rights of the caller changed after a build began,
+the build is made again. No number of tries ends this. A caller whose rights
+change during every build gets its answer when they stop.
 
 A report can read as the system, and the history has rows as they were and
 rows that are gone. Nothing tells the server for whom such content was
@@ -495,7 +520,10 @@ that holds a count. A build that has to give other rows has two ways:
 `EntityHistory` and `ctx.entity_history_page()` give the events of a row of a
 protected type to who may read the row now. They give all of them or none.
 Everybody else gets the answer for a row that never was, with a total of 0,
-and no frame when the hidden history grows.
+and no frame when the hidden history grows. The caller is judged first, by the
+newest event and the newest stored state. The page is read only for who gets
+it, so the time of the answer does not grow with a hidden history. A history
+provider answers that first read through `entity_history_head()`.
 
 | the row | who gets its history |
 | --- | --- |
@@ -512,6 +540,9 @@ and no frame when the hidden history grows.
   moment.
 - A history is hidden when this server cannot tell where the row was last: it
   does not know the type, or it cannot read the last stored state.
+- An error of the history goes to who may read the row as it is stored, and to
+  who reads every row. A caller who could read a deleted row gets the answer
+  for a row that never was.
 - A page that a report or a query build reads is judged once. The WebSocket
   answer to `EntityHistory` follows the row and the policy.
 - `committed_history_event()`, `replay_store()` and the history provider of the

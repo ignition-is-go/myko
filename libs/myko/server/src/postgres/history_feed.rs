@@ -278,14 +278,18 @@ mod tests {
             };
             let event = MEvent::from_item(&item, kind, "fixture");
             let payload = serde_json::to_string(&event).expect("typed event");
+            let change_type = match kind {
+                MEventType::SET => "SET",
+                MEventType::DEL => "DEL",
+            };
             self.client
                 .execute(
                     &format!(
                         "INSERT INTO {} (id, item_type, item_id, change_type, tx, event) \
-                 VALUES ($1, $2, $3, 'SET', 'fixture', ($4::text)::jsonb)",
+                 VALUES ($1, $2, $3, $5, 'fixture', ($4::text)::jsonb)",
                         qi(&self.config.table)
                     ),
-                    &[&id, &item_type, &item_id, &payload],
+                    &[&id, &item_type, &item_id, &payload, &change_type],
                 )
                 .expect("insert event");
         }
@@ -328,6 +332,36 @@ mod tests {
                 HistoryUpdate::Idle => {}
                 other @ HistoryUpdate::Reset(_) => panic!("unexpected replay update: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires MYKO_HISTORY_TEST_URL pointing to a dedicated temporary database"]
+    fn the_head_of_a_history_is_the_newest_end_of_its_pages() {
+        let mut fixture = Fixture::new();
+        let store = super::super::PostgresHistoryStore::new(fixture.config.clone()).expect("store");
+        let first = |limit| myko::wire::QueryWindow { offset: 0, limit };
+        let kinds = [
+            MEventType::DEL,
+            MEventType::SET,
+            MEventType::SET,
+            MEventType::DEL,
+            MEventType::DEL,
+            MEventType::SET,
+        ];
+        for id in 0..=kinds.len() {
+            let page = store
+                .load_entity_history_page("Server", "row", &first(100))
+                .expect("page");
+            let head = store
+                .load_entity_history_head("Server", "row")
+                .expect("head");
+            let expected = myko::server::HistoryHead::in_first_page(&page, 100);
+            assert_eq!(Some(head), expected, "after {id} events");
+            let Some(kind) = kinds.get(id) else { continue };
+            let id = i64::try_from(id).expect("id") * 2 + 1;
+            fixture.insert(id, "row", *kind, "Server");
+            fixture.insert(id + 1, "other", MEventType::SET, "Server");
         }
     }
 

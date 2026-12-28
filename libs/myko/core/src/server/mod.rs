@@ -82,7 +82,7 @@ pub use history_feed::{
 };
 pub use history_replay::{
     CommittedHistoryEvent, EntityHistory, EntityHistoryAliasRegistration, HistoryEntityKey,
-    HistoryEvent, HistoryPage, HistoryReplayProvider, history_storage_types,
+    HistoryEvent, HistoryHead, HistoryPage, HistoryReplayProvider, history_storage_types,
 };
 pub use partition::{
     MergedAcrossPartitions, MergedViewRegistration, PartitionError, PartitionKey,

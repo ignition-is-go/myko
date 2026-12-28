@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use myko::{
     command::{CommandContext, CommandError, CommandHandler},
-    entities::framework_reports::{EventsForTransaction, GetInterruptedCommands},
+    entities::framework_reports::{EventsForTransaction, GetInterruptedCommands, GetPersistHealth},
     graph::EntityRef,
     hyphae::{Cell, CellImmutable, Gettable as _, scheduler::Domain},
     prelude::Reporting as _,
@@ -330,5 +330,32 @@ async fn an_interrupted_command_names_the_rows_that_its_reader_may_read() -> Tes
     };
     assert_eq!(rows("alice"), BTreeSet::from(["a1".to_owned()]));
     assert_eq!(rows("bob"), BTreeSet::from(["b1".to_owned()]));
+    Ok(())
+}
+
+/// The text of a store error can name rows. The counts and the state are for
+/// everybody.
+#[tokio::test]
+async fn the_text_of_a_store_error_is_for_who_has_no_row_limits() -> TestResult {
+    let f = fixture().await?;
+    let health = f.server.ctx().persist_health();
+    health.record_error("persist failed for RlScene b1".into());
+    let whole = ReportContext::new(
+        Arc::new(RequestContext::internal(
+            "health".into(),
+            f.server.host_id,
+            "test",
+        )),
+        Arc::new(f.server.ctx()),
+    );
+    for (ctx, told) in [
+        (reader(&f, "alice"), None),
+        (reader(&f, "admin"), Some("persist failed for RlScene b1")),
+        (whole, Some("persist failed for RlScene b1")),
+    ] {
+        let got = ctx.report(GetPersistHealth {}).get();
+        assert_eq!(got.last_error.as_deref(), told);
+        assert_eq!((got.total_errors, got.healthy), (1, false));
+    }
     Ok(())
 }

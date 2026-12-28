@@ -7,6 +7,10 @@
 //! not take a step at one moment, so both count: the row has to be in reach
 //! as it is stored and in the newest state that the history knows. What
 //! cannot be judged is answered like the history of a row that never was.
+//!
+//! A row is judged before its history is read. What that takes does not grow
+//! with the history, and it is the same for a row that never was, so the time
+//! of an answer does not tell of events that are kept back.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -14,8 +18,8 @@ use std::{
 };
 
 use super::{
-    HandlerRegistry, HistoryEntityKey, HistoryPage, HistoryReplayProvider, MykoServerContext,
-    PartitionError, aside, history_storage_types,
+    HandlerRegistry, HistoryEntityKey, HistoryHead, HistoryPage, HistoryReplayProvider,
+    MykoServerContext, PartitionError, aside, history_storage_types,
 };
 use crate::{
     item::AnyItem,
@@ -35,14 +39,28 @@ pub struct HistoryReader {
     kinds: Vec<String>,
 }
 
-/// One page as the history has it, and what it takes to judge it.
+/// What was read of a history.
 pub(super) struct Loaded {
-    pub(super) page: HistoryPage,
+    /// The page, for a caller who could have it when it was read.
+    page: Option<HistoryPage>,
+    /// Known after the page, so it is as new as every event of the page.
     newest: Newest,
+}
+
+/// What a caller gets of what was read.
+pub(super) enum Look<'a> {
+    Page(&'a HistoryPage),
+    /// The answer for a row that never was.
+    Nothing,
+    /// The caller may have a page that was not read, or its rights moved so
+    /// that they have to be judged by a state that was not read.
+    ReadAgain,
 }
 
 /// The newest state that a history knows.
 enum Newest {
+    /// Nobody asked for it. The caller was not to be judged.
+    NotRead,
     /// It has no event.
     Nothing,
     /// It has no state, or one that this server cannot read as the row.
@@ -58,11 +76,6 @@ pub struct EventsByRow {
     events: Vec<(MEvent, Option<HistoryEntityKey>)>,
     rows: HashMap<HistoryEntityKey, (HistoryReader, Loaded)>,
 }
-
-const NEWEST: QueryWindow = QueryWindow {
-    offset: 0,
-    limit: 1,
-};
 
 const NO_EVENTS: HistoryPage = HistoryPage {
     events: Vec::new(),
@@ -87,7 +100,7 @@ impl EventsByRow {
             }
             let row = HistoryReader::new(Some(server), server.registry.clone(), key.clone(), read)
                 .and_then(|reader| {
-                    let loaded = reader.load(&NEWEST, &mut read.clone())?;
+                    let loaded = reader.load_newest(&mut read.clone())?;
                     Ok((reader, loaded))
                 });
             match row {
@@ -204,15 +217,17 @@ impl HistoryReader {
         window: &QueryWindow,
         read: &mut ReadAccess,
     ) -> Result<HistoryPage, String> {
-        let loaded = self.load(window, read)?;
-        Ok(if self.allows(&loaded, read) {
-            loaded.page
-        } else {
-            NO_EVENTS
-        })
+        loop {
+            let loaded = self.load(window, read)?;
+            match self.look(&loaded, read) {
+                Look::Page(page) => return Ok(page.clone()),
+                Look::Nothing => return Ok(NO_EVENTS),
+                Look::ReadAgain => {}
+            }
+        }
     }
 
-    /// Read the page at `window` from the history. It judges nothing.
+    /// Read the page at `window`, if the caller may have it.
     ///
     /// # Errors
     ///
@@ -223,33 +238,78 @@ impl HistoryReader {
         window: &QueryWindow,
         read: &mut ReadAccess,
     ) -> Result<Loaded, String> {
-        let unknown = Loaded {
-            page: NO_EVENTS,
-            newest: Newest::Unknown,
-        };
-        let judged = self.is_judged(read);
-        aside(|| {
-            let page = self.provider.entity_history_page(&self.key, window)?;
-            let newest = if judged {
-                // After the page, so that it knows every event of the page.
-                self.newest(&page, window)?
-            } else {
-                Newest::Unknown
-            };
-            Ok(Loaded { page, newest })
-        })
-        .or_else(|error: String| {
-            if !judged || self.stored_in_reach(read) == Some(true) {
-                return Err(error);
+        let page = || aside(|| self.provider.entity_history_page(&self.key, window));
+        if !self.is_judged(read) {
+            return Ok(Loaded {
+                page: Some(page()?),
+                newest: Newest::NotRead,
+            });
+        }
+        // Who may read the row as it is stored can have the page read, and is
+        // judged by the history after it. Everybody else is judged first. The
+        // same is read for a row that is stored out of reach, so that it takes
+        // as long as one that is not there.
+        if self.stored_in_reach(read) != Some(true) {
+            let before = self.load_newest(read)?;
+            if matches!(before.newest, Newest::Nothing) || !self.allows(&before, read) {
+                return Ok(before);
             }
-            tracing::warn!(%error, "could not read a history that its reader may not have");
-            Ok(unknown)
+        }
+        let read_page = || {
+            let page = page()?;
+            let newest = match self.newest_in(&page, window) {
+                Some(newest) => newest,
+                None => self.newest()?,
+            };
+            Ok(Loaded {
+                page: Some(page),
+                newest,
+            })
+        };
+        read_page().or_else(|error| self.not_loaded(error, read))
+    }
+
+    /// Read only what it takes to judge the caller. This is all that is read
+    /// for one who gets nothing, whether the row is there or not.
+    ///
+    /// # Errors
+    ///
+    /// The error of the history, for who may read the row.
+    fn load_newest(&self, read: &mut ReadAccess) -> Result<Loaded, String> {
+        self.newest()
+            .map(|newest| Loaded { page: None, newest })
+            .or_else(|error| self.not_loaded(error, read))
+    }
+
+    /// The error of a history can tell of its events, so it goes only to who
+    /// may read the row as it is stored. The others get nothing.
+    fn not_loaded(&self, error: String, read: &mut ReadAccess) -> Result<Loaded, String> {
+        if !self.is_judged(read) || self.stored_in_reach(read) == Some(true) {
+            return Err(error);
+        }
+        tracing::warn!(%error, "could not read a history that its reader may not have");
+        Ok(Loaded {
+            page: None,
+            newest: Newest::Unknown,
         })
+    }
+
+    /// What the caller gets of `loaded`, by the stores and the policy of now.
+    /// `read` is resolved again when the policy moved.
+    pub(super) fn look<'a>(&self, loaded: &'a Loaded, read: &mut ReadAccess) -> Look<'a> {
+        let allowed = self.allows(loaded, read);
+        match (&loaded.page, &loaded.newest) {
+            (Some(page), _) if allowed => Look::Page(page),
+            (_, Newest::Nothing) => Look::Nothing,
+            (None, _) if allowed => Look::ReadAgain,
+            (_, Newest::NotRead) => Look::ReadAgain,
+            _ => Look::Nothing,
+        }
     }
 
     /// Whether the caller may have what was loaded, judged by the stores and
     /// the policy of now. `read` is resolved again when the policy moved.
-    pub(super) fn allows(&self, loaded: &Loaded, read: &mut ReadAccess) -> bool {
+    fn allows(&self, loaded: &Loaded, read: &mut ReadAccess) -> bool {
         if !read.is_current() {
             *read = read.again();
         }
@@ -257,8 +317,8 @@ impl HistoryReader {
             return true;
         }
         let newest = match &loaded.newest {
-            Newest::Nothing => return loaded.page.total_count == 0,
-            Newest::Unknown => None,
+            Newest::Nothing => return true,
+            Newest::Unknown | Newest::NotRead => None,
             Newest::State { row, .. } => Some(row),
         };
         let (stored, newest) = read.read_whole(&self.registry, |whole, _| {
@@ -276,7 +336,7 @@ impl HistoryReader {
             Newest::State { row, deleted } => {
                 *deleted || !stored.is_empty() || has_entity_source(row.entity_type())
             }
-            Newest::Nothing | Newest::Unknown => false,
+            Newest::Nothing | Newest::Unknown | Newest::NotRead => false,
         };
         // A row that is gone from the stores and not from the history was
         // last stored in a state that the history does not know yet.
@@ -296,8 +356,8 @@ impl HistoryReader {
         if let Some(allowed) = self.stored_in_reach(read) {
             return Ok(allowed);
         }
-        let loaded = self.load(&NEWEST, read)?;
-        Ok(loaded.page.total_count > 0 && self.allows(&loaded, read))
+        let loaded = self.load_newest(read)?;
+        Ok(!matches!(loaded.newest, Newest::Nothing) && self.allows(&loaded, read))
     }
 
     /// `None` when the row is not stored.
@@ -319,48 +379,34 @@ impl HistoryReader {
 
     /// The newest state, which is that of the newest event that stored one. A
     /// deletion carries only what its writer gave it.
-    fn newest(&self, page: &HistoryPage, window: &QueryWindow) -> Result<Newest, String> {
-        if window.offset == 0
-            && let Some(newest) = self.newest_in(page, window.limit)
-        {
-            return Ok(newest);
-        }
-        let mut limit = 1_usize;
-        loop {
-            let page = self
-                .provider
-                .entity_history_page(&self.key, &QueryWindow { offset: 0, limit })?;
-            if let Some(newest) = self.newest_in(&page, limit) {
-                return Ok(newest);
-            }
-            limit = limit.saturating_mul(2);
-        }
+    fn newest(&self) -> Result<Newest, String> {
+        let head = aside(|| self.provider.entity_history_head(&self.key))?;
+        Ok(self.newest_of(&head))
     }
 
-    /// `None` when `page`, the first `limit` events, ends before the newest
-    /// state.
-    fn newest_in(&self, page: &HistoryPage, limit: usize) -> Option<Newest> {
-        let mut events = page.events.iter().map(|event| &event.event);
-        let Some(state) = events.find(|event| event.change_type == MEventType::SET) else {
-            return if page.total_count == 0 {
-                Some(Newest::Nothing)
-            } else {
-                (page.events.len() < limit).then_some(Newest::Unknown)
-            };
+    /// `None` when `page`, read at `window`, does not have it.
+    fn newest_in(&self, page: &HistoryPage, window: &QueryWindow) -> Option<Newest> {
+        if window.offset > 0 {
+            return None;
+        }
+        HistoryHead::in_first_page(page, window.limit).map(|head| self.newest_of(&head))
+    }
+
+    fn newest_of(&self, head: &HistoryHead) -> Newest {
+        let Some(last) = &head.last else {
+            return Newest::Nothing;
+        };
+        let Some(state) = head.state.as_ref().map(|event| &event.event) else {
+            return Newest::Unknown;
         };
         let row = self
             .handlers
             .item_parser(&state.item_type)
             .and_then(|parse| parse(state.item.clone()).ok())
             .filter(|row| row.id() == self.key.item_id);
-        Some(row.map_or(Newest::Unknown, |row| {
-            Newest::State {
-                row,
-                deleted: page
-                    .events
-                    .first()
-                    .is_some_and(|event| event.event.change_type == MEventType::DEL),
-            }
-        }))
+        row.map_or(Newest::Unknown, |row| Newest::State {
+            row,
+            deleted: last.event.change_type == MEventType::DEL,
+        })
     }
 }

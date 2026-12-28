@@ -198,6 +198,7 @@ impl Authorizer for Policy {
 #[derive(Default)]
 pub struct LivePolicy {
     removed: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    unlimited: std::sync::Mutex<std::collections::HashSet<String>>,
     revision: std::sync::atomic::AtomicU64,
 }
 impl LivePolicy {
@@ -207,8 +208,22 @@ impl LivePolicy {
     pub fn restore(&self, subject: &str, project: &str) {
         self.edit(|removed| removed.remove(&(subject.into(), project.into())));
     }
+    /// With `on`, no rows are kept from the subject.
+    pub fn unlimited(&self, subject: &str, on: bool) {
+        let mut unlimited = self.unlimited.lock().expect("policy lock");
+        if on {
+            unlimited.insert(subject.into());
+        } else {
+            unlimited.remove(subject);
+        }
+        drop(unlimited);
+        self.moved();
+    }
     fn edit(&self, change: impl FnOnce(&mut std::collections::HashSet<(String, String)>) -> bool) {
         change(&mut self.removed.lock().expect("policy lock"));
+        self.moved();
+    }
+    fn moved(&self) {
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -229,6 +244,9 @@ impl Authorizer for LivePolicy {
     }
     fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
         let subject = &identity?.principal.subject;
+        if self.unlimited.lock().ok()?.contains(subject) {
+            return None;
+        }
         let removed = self.removed.lock().ok()?;
         Some(access(
             subject,

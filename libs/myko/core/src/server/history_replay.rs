@@ -2,7 +2,7 @@
 
 use std::{
     any::Any,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc},
 };
 
 use chrono::{DateTime, Utc};
@@ -10,17 +10,19 @@ use chrono::{DateTime, Utc};
 use crate::{
     common::with_id::{WithId, WithTypedId},
     core::capability::HistoryReading,
-    hyphae::{Cell, CellImmutable, CellMutable, Mutable, Signal, Watchable, WeakCell},
+    hyphae::{
+        Cell, CellImmutable, CellMutable, Gettable as _, Mutable, Signal, Watchable, WeakCell,
+    },
     item::{AnyItem, Eventable},
     query::{
         QueryHandler, QueryWindowBuildArgs, ReadAccess, WindowedQuerySnapshot, WindowedQuerySource,
     },
     server::{
         HandlerRegistry,
-        history_rights::{HistoryReader, Loaded},
+        history_rights::{HistoryReader, Loaded, Look},
     },
     store::StoreRegistry,
-    wire::{MEvent, QueryWindow},
+    wire::{MEvent, MEventType, QueryWindow},
 };
 
 /// A durable event returned by an entity-history lookup.
@@ -69,6 +71,31 @@ impl Eventable for HistoryEvent {
 pub struct HistoryPage {
     pub events: Vec<HistoryEvent>,
     pub total_count: usize,
+}
+
+/// The newest end of an entity's durable history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryHead {
+    /// The newest event.
+    pub last: Option<HistoryEvent>,
+    /// The newest event that stored a state. A deletion is none.
+    pub state: Option<HistoryEvent>,
+}
+
+impl HistoryHead {
+    /// The head as `page` has it, which was read from offset 0 with `limit`.
+    /// `None` when older events could still have a part of it.
+    #[must_use]
+    pub fn in_first_page(page: &HistoryPage, limit: usize) -> Option<Self> {
+        let state = page
+            .events
+            .iter()
+            .find(|event| event.event.change_type == MEventType::SET);
+        (state.is_some() || page.events.len() < limit).then(|| Self {
+            last: page.events.first().cloned(),
+            state: state.cloned(),
+        })
+    }
 }
 
 /// Typed identity of an entity whose durable event history is queried.
@@ -172,6 +199,8 @@ struct HistoryWindowState {
     owed: bool,
     /// Whether the last answer was that of a row that never was.
     empty: bool,
+    /// Whether [`HistoryWindow::read_later`] has a read to come.
+    later: bool,
 }
 
 struct Held {
@@ -188,9 +217,10 @@ impl HistoryWindow {
 
     /// Read the page again, at `next` when the caller moved the window. No
     /// lock is held while the history is read.
-    fn refresh(&self, next: Option<QueryWindow>) -> Result<(), String> {
+    fn refresh(self: &Arc<Self>, next: Option<QueryWindow>) -> Result<(), String> {
         let (started, window, mut read) = {
             let mut state = self.lock();
+            state.later = false;
             if let Some(next) = next {
                 state.selection = next;
                 state.owed = true;
@@ -218,7 +248,7 @@ impl HistoryWindow {
     }
 
     /// The first answer, in the cell that gets the later ones.
-    fn begin(&self) -> Cell<Arc<WindowedQuerySnapshot>, CellMutable> {
+    fn begin(self: &Arc<Self>) -> Cell<Arc<WindowedQuerySnapshot>, CellMutable> {
         let mut state = self.lock();
         let first = state
             .answer(&self.reader)
@@ -229,14 +259,14 @@ impl HistoryWindow {
             });
         let out = Cell::new(Arc::new(first));
         state.out = Some(out.downgrade());
-        drop(state);
+        self.read_later(state);
         out
     }
 
     /// Judge the page again and give the answer, if there is a new one.
     // The state is held until the batch has the answer.
     #[allow(clippy::significant_drop_tightening)]
-    fn show(&self) {
+    fn show(self: &Arc<Self>) {
         let mut state = self.lock();
         let Some(out) = state.out.as_ref().and_then(WeakCell::upgrade) else {
             return;
@@ -246,8 +276,36 @@ impl HistoryWindow {
             if let Some(answer) = state.answer(&self.reader) {
                 out.set(Arc::new(answer));
             }
-            drop(state);
+            self.read_later(state);
         });
+    }
+
+    /// Read the page that the last look found missing, on a thread of its own.
+    /// The look can be a part of a write, which must not wait for a disk.
+    fn read_later(self: &Arc<Self>, state: MutexGuard<'_, HistoryWindowState>) {
+        static LATER: OnceLock<mpsc::Sender<Weak<HistoryWindow>>> = OnceLock::new();
+        let wanted = state.later;
+        drop(state);
+        if !wanted {
+            return;
+        }
+        let later = LATER.get_or_init(|| {
+            let (ask, asked) = mpsc::channel::<Weak<Self>>();
+            let started = std::thread::Builder::new()
+                .name("myko-history-late".to_owned())
+                .spawn(move || {
+                    for window in asked {
+                        if let Some(Err(error)) = window.upgrade().map(|it| it.refresh(None)) {
+                            tracing::warn!(%error, "could not read a history that came into reach");
+                        }
+                    }
+                });
+            if let Err(error) = started {
+                tracing::error!(%error, "no thread reads the histories that come into reach");
+            }
+            ask
+        });
+        drop(later.send(Arc::downgrade(self)));
     }
 }
 
@@ -257,9 +315,18 @@ impl HistoryWindowState {
     /// tell that something happened to the row.
     fn answer(&mut self, reader: &HistoryReader) -> Option<WindowedQuerySnapshot> {
         let held = self.held.as_mut()?;
-        let page = Some(&held.loaded.page)
-            .filter(|page| page.total_count > 0)
-            .filter(|_| reader.allows(&held.loaded, &mut self.read));
+        let page = match reader.look(&held.loaded, &mut self.read) {
+            Look::Page(page) => Some(page).filter(|page| page.total_count > 0),
+            Look::Nothing => None,
+            Look::ReadAgain => {
+                self.later = true;
+                // The page comes when it is read. What was shown goes now.
+                if !held.shown {
+                    return None;
+                }
+                None
+            }
+        };
         let owed = self.owed && held.window == self.selection;
         let news = if page.is_some() {
             !held.shown
@@ -304,17 +371,29 @@ fn entity_history_window_source(
             held: None,
             owed: false,
             empty: true,
+            later: false,
         }),
     });
 
     let for_commits = window.clone();
-    let commits = context.committed_history_event().subscribe(move |signal| {
+    let committed = context.committed_history_event();
+    // A subscription begins with the last value. The first read below knows
+    // that event. To read for it as well would take longer exactly when the
+    // last write of anybody was one to this row.
+    let known = committed.get();
+    let commits = committed.subscribe(move |signal| {
         let Signal::Value(committed) = signal else {
             return;
         };
         let Some(committed) = committed.as_ref() else {
             return;
         };
+        if known
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, committed))
+        {
+            return;
+        }
         let reader = &for_commits.reader;
         if committed.key.item_id != reader.key().item_id
             || !reader
@@ -494,6 +573,26 @@ pub trait HistoryReplayProvider: Send + Sync {
         Err("Entity history is not supported by this provider".to_string())
     }
 
+    /// Load the newest end of an entity's durable history.
+    ///
+    /// It is read to judge who may have the history, also for those who may
+    /// not and for a row that has none. A backend should answer it in a time
+    /// that does not grow with the number of events. This one reads pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when history is unsupported or cannot be read.
+    fn entity_history_head(&self, key: &HistoryEntityKey) -> Result<HistoryHead, String> {
+        let mut limit = 1_usize;
+        loop {
+            let page = self.entity_history_page(key, &QueryWindow { offset: 0, limit })?;
+            if let Some(head) = HistoryHead::in_first_page(&page, limit) {
+                return Ok(head);
+            }
+            limit = limit.saturating_mul(2);
+        }
+    }
+
     /// Replay all events with `created_at <= until` into a fresh `StoreRegistry`.
     ///
     /// `until` is an ISO 8601 timestamp string.
@@ -512,7 +611,6 @@ pub trait HistoryReplayProvider: Send + Sync {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use hyphae::Gettable;
     use serde_json::json;
     use uuid::Uuid;
 
@@ -525,7 +623,6 @@ mod tests {
             HandlerRegistry, MykoServerContext, MykoServerRuntime, PersisterRouter,
             RelationshipManager,
         },
-        wire::MEventType,
     };
 
     struct TestHistoryProvider {

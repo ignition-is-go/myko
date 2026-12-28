@@ -36,7 +36,9 @@ use myko::{
     identity::UserId,
     prelude::*,
     request::RequestContext,
-    server::{HandlerRegistry, HistoryEntityKey, HistoryReplayProvider, MykoServerContext},
+    server::{
+        HandlerRegistry, HistoryEntityKey, HistoryHead, HistoryReplayProvider, MykoServerContext,
+    },
     wire::{MEventType, QueryWindow},
 };
 use myko_auth::{
@@ -990,6 +992,12 @@ impl Life {
         let window = |offset, limit| QueryWindow { offset, limit };
         let page = history.entity_history_page(&id, &window(0, 100)).unwrap();
         assert_eq!(page.total_count, changes.len(), "{key:?}");
+        let head = history.entity_history_head(&id).unwrap();
+        assert_eq!(
+            Some(head),
+            HistoryHead::in_first_page(&page, 100),
+            "{key:?}"
+        );
         let part = history.entity_history_page(&id, &window(1, 2)).unwrap();
         assert_eq!(part.total_count, changes.len());
         assert_eq!(

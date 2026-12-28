@@ -11,16 +11,24 @@
 
 mod row_access_fixture;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::StreamExt as _;
 use myko::{
     core::capability::HistoryReading as _,
+    hyphae::{Cell, CellImmutable},
     prelude::Eventable,
     query::EntityHistory,
     report::{ExportEntityTree, ReportContext},
     request::RequestContext,
-    server::HistoryEntityKey,
+    server::{
+        CommittedHistoryEvent, HandlerRegistry, HistoryEntityKey, HistoryPage,
+        HistoryReplayProvider,
+    },
+    store::StoreRegistry,
     wire::{
         MEventType, MykoMessage,
         query::{QueryWindow, QueryWindowUpdate, WrappedQuery},
@@ -46,11 +54,19 @@ struct Test {
 
 /// The rows of the fixture, each with a history of one event.
 async fn start() -> TestResult<Test> {
-    let policy = Arc::new(LivePolicy::default());
     let history = Arc::new(MemoryHistory::default());
+    start_on(history.clone(), history).await
+}
+
+/// `provider` gives the server what is recorded in `history`.
+async fn start_on(
+    history: Arc<MemoryHistory>,
+    provider_of_history: Arc<dyn HistoryReplayProvider>,
+) -> TestResult<Test> {
+    let policy = Arc::new(LivePolicy::default());
     let provider = MykoAuthProvider::new(Arc::new(Tokens), policy.clone()).with_live_permissions();
     let server = MykoServer::builder()
-        .with_history_replay(history.clone())
+        .with_history_replay(provider_of_history)
         .build();
     let f = fixture_on(provider, server).await?;
     for (id, project) in [("a1", "a"), ("a2", "a"), ("a3", "a"), ("b1", "b")] {
@@ -505,5 +521,184 @@ async fn a_tree_of_the_past_is_judged_by_the_rights_of_now() -> TestResult {
         tree(&t, "alice", start).is_err(),
         "a row that was in b last"
     );
+    Ok(())
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// The history of the fixture, which remembers what was read of it.
+#[derive(Default)]
+struct Watched {
+    history: Arc<MemoryHistory>,
+    asked: Mutex<Vec<(usize, usize)>>,
+    /// The row whose history cannot be read.
+    fails: Mutex<Option<&'static str>>,
+    /// Runs once, before the next read of a page of ten.
+    before: Mutex<Option<Hook>>,
+}
+
+impl Watched {
+    fn asked(&self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+}
+
+impl HistoryReplayProvider for Watched {
+    fn committed_history_event(&self) -> Cell<Option<Arc<CommittedHistoryEvent>>, CellImmutable> {
+        self.history.committed_history_event()
+    }
+    fn entity_history_page(
+        &self,
+        key: &HistoryEntityKey,
+        window: &QueryWindow,
+    ) -> Result<HistoryPage, String> {
+        if window.limit == 10 {
+            let before = self.before.lock().unwrap().take();
+            if let Some(before) = before {
+                before();
+            }
+        }
+        self.asked
+            .lock()
+            .unwrap()
+            .push((window.offset, window.limit));
+        if *self.fails.lock().unwrap() == Some(&*key.item_id) {
+            return Err(format!("event 7 of {} does not read", key.item_id));
+        }
+        self.history.entity_history_page(key, window)
+    }
+    fn replay_to_store(
+        &self,
+        until: &str,
+        handlers: &HandlerRegistry,
+    ) -> Result<Arc<StoreRegistry>, String> {
+        self.history.replay_to_store(until, handlers)
+    }
+}
+
+async fn watched() -> TestResult<(Test, Arc<Watched>)> {
+    let watched = Arc::new(Watched::default());
+    let t = start_on(watched.history.clone(), watched.clone()).await?;
+    Ok((t, watched))
+}
+
+/// The page of a history is read only for who gets it. For the others the
+/// same is read as for a row that never was, and that has no size.
+#[tokio::test]
+async fn a_history_that_is_kept_back_is_not_read() -> TestResult {
+    let (t, watched) = watched().await?;
+    for n in 0..50 {
+        t.put(&scene("b1", "b", &n.to_string()))?;
+    }
+    let mut asked = Vec::new();
+    for id in ["no-such-row", "b1"] {
+        let mut reader = Reader::open_at(&t, "alice", SCENE, id, 3, 10).await?;
+        assert_eq!(reader.page().await?.total, 0);
+        assert_eq!(reader.at_rest().await?, None);
+        reader.close().await?;
+        asked.push(watched.asked());
+    }
+    assert_eq!(asked[0], asked[1]);
+    assert!(only_the_newest(&asked[0]), "{asked:?}");
+    // Nor when it goes on.
+    let mut reader = Reader::open(&t, "alice", SCENE, "b1").await?;
+    assert_eq!(reader.page().await?, page(&[]));
+    t.put(&scene("b1", "b", "more"))?;
+    assert_eq!(reader.at_rest().await?, None);
+    let asked = watched.asked();
+    assert!(only_the_newest(&asked), "{asked:?}");
+    Ok(())
+}
+
+fn only_the_newest(asked: &[(usize, usize)]) -> bool {
+    !asked.is_empty() && asked.iter().all(|window| *window == (0, 1))
+}
+
+/// The page is read after its caller was judged. An event that comes between
+/// the two is judged as well.
+#[tokio::test]
+async fn an_event_that_comes_before_the_page_is_judged_with_it() -> TestResult {
+    for offset in [0, 1] {
+        let (t, watched) = watched().await?;
+        t.put(&scene("a1", "a", "second"))?;
+        let history = watched.history.clone();
+        *watched.before.lock().unwrap() = Some(Box::new(move || {
+            history.record(&scene("a1", "b", "SECRET"), MEventType::SET);
+        }));
+        let mut reader = Reader::open_at(&t, "alice", SCENE, "a1", offset, 10).await?;
+        assert_eq!(reader.page().await?.total, 0, "from {offset} on");
+    }
+    Ok(())
+}
+
+/// A page away from the first one does not have the newest state. It is
+/// judged by a read of its own.
+#[tokio::test]
+async fn a_later_page_of_a_history_that_is_ahead_is_kept_back() -> TestResult {
+    let t = start().await?;
+    t.put(&scene("a1", "b", "SECRET"))?;
+    t.put(&scene("a1", "a", "back"))?;
+    t.history
+        .record(&scene("a1", "b", "ahead"), MEventType::SET);
+    for offset in 0..5 {
+        let mut reader = Reader::open_at(&t, "alice", SCENE, "a1", offset, 10).await?;
+        assert_eq!(reader.page().await?.total, 0, "from {offset} on");
+    }
+    Ok(())
+}
+
+/// The error of a history can name an event. It goes to who may read the row
+/// as it is stored.
+#[tokio::test]
+async fn the_error_of_a_history_goes_to_who_may_read_the_stored_row() -> TestResult {
+    let (t, watched) = watched().await?;
+    t.take_away(&scene("a2", "a", "a2"))?;
+    let first = QueryWindow {
+        offset: 0,
+        limit: 10,
+    };
+    for (who, id, told) in [
+        ("alice", "a1", true),
+        ("alice", "a2", false),
+        ("alice", "b1", false),
+        ("alice", "no-such-row", false),
+        ("bob", "b1", true),
+        ("bob", "a1", false),
+        ("admin", "a2", true),
+        ("admin", "b1", true),
+    ] {
+        *watched.fails.lock().unwrap() = Some(id);
+        let key = HistoryEntityKey::new(SCENE, id);
+        let got = report_of(&t, who)?.entity_history_page(&key, &first);
+        if told {
+            assert!(got.unwrap_err().contains("event 7"), "{who} asks for {id}");
+        } else {
+            assert_eq!(got, Ok(NONE), "{who} asks for {id}");
+        }
+    }
+    Ok(())
+}
+
+const NONE: HistoryPage = HistoryPage {
+    events: Vec::new(),
+    total_count: 0,
+};
+
+/// A policy can limit a reader who had no limits while a page is read for it.
+#[tokio::test]
+async fn a_reader_who_is_limited_during_a_read_gets_what_it_may_have() -> TestResult {
+    let (t, watched) = watched().await?;
+    let first = QueryWindow {
+        offset: 0,
+        limit: 10,
+    };
+    for (id, total) in [("a1", 1), ("b1", 0)] {
+        let report = report_of(&t, "alice")?;
+        t.policy.unlimited("alice", true);
+        let policy = t.policy.clone();
+        *watched.before.lock().unwrap() = Some(Box::new(move || policy.unlimited("alice", false)));
+        let got = report.entity_history_page(&HistoryEntityKey::new(SCENE, id), &first)?;
+        assert_eq!(got.total_count, total, "{id}");
+    }
     Ok(())
 }
