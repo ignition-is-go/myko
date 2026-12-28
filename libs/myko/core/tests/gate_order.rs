@@ -1,10 +1,14 @@
 //! A write into a partition, the thread of that partition and a holder of the
 //! access gate never wait for each other.
 //!
-//! Each case stops the thread of a partition with a job of its own, queues
-//! behind it what a shared removal derives there, and then starts the writers
+//! The first cases stop the thread of a partition with a job of its own, queue
+//! behind it what a shared removal derives there, and then start the writers
 //! that used to end in a ring of waits. A case that is not through by its time
 //! limit fails. Its threads are left as they are.
+//!
+//! The cases with one thread walk a path that took two places in the other
+//! order than `store/order.rs` has them. Nothing waits there. A debug build
+//! stops them by its check of the order, on the first run.
 
 #![allow(
     clippy::expect_used,
@@ -28,8 +32,10 @@ use myko::{
     },
     prelude::{AnyItem, Eventable, MEventType},
     server::{
-        HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
-        PersistError, RelationshipManager, WriteAuthority, persister::PersisterRouter,
+        CommittedHistoryEvent, HandlerRegistry, HistoryEntityKey, HistoryPage,
+        HistoryReplayProvider, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
+        PartitionKey, PartitionSchema, PersistError, ProposedState, RelationshipManager,
+        WriteAuthority, persister::PersisterRouter,
     },
     store::StoreRegistry,
 };
@@ -99,12 +105,69 @@ pub mod cue {
         pub folder_id: GoFolderId,
     }
 }
+pub mod book {
+    use std::sync::Arc;
+
+    use super::cue::{GoCue, GoCueId};
+    use myko::prelude::*;
+    /// In a room, under a routed row, and secured through it.
+    #[myko_item]
+    pub struct GoBook {
+        pub room: Arc<str>,
+        #[belongs_to(GoCue)]
+        pub cue_id: GoCueId,
+    }
+}
+pub mod mark {
+    use std::sync::Arc;
+
+    use super::{
+        folder::{GoFolder, GoFolderId},
+        note::{GoNote, GoNoteId},
+    };
+    use myko::prelude::*;
+    /// In a room, on a note, and secured through its shared folder. Removing
+    /// the note removes it.
+    #[myko_item]
+    pub struct GoMark {
+        pub room: Arc<str>,
+        #[belongs_to(GoNote)]
+        pub note_id: GoNoteId,
+        #[belongs_to(GoFolder)]
+        pub folder_id: GoFolderId,
+    }
+}
+pub mod tag {
+    use myko::prelude::*;
+    /// Shared, and nothing that anybody's rights rest on.
+    #[myko_item]
+    pub struct GoTag {}
+}
+pub mod bin {
+    use super::{
+        project::{GoProject, GoProjectId},
+        tag::{GoTag, GoTagId},
+    };
+    use myko::prelude::*;
+    /// Shared, secured through its project. Removing its tag removes it.
+    #[myko_item]
+    pub struct GoBin {
+        #[belongs_to(GoProject)]
+        pub project_id: GoProjectId,
+        #[belongs_to(GoTag)]
+        pub tag_id: GoTagId,
+    }
+}
+use bin::GoBin;
+use book::GoBook;
 use cue::GoCue;
 use folder::GoFolder;
+use mark::GoMark;
 use note::GoNote;
 use project::GoProject;
 use room::GoRoom;
 use scene::GoScene;
+use tag::GoTag;
 
 thread_local! {
     /// Told once when this thread asks which room a row goes to.
@@ -115,7 +178,58 @@ thread_local! {
 
 fn tell(hook: &'static std::thread::LocalKey<RefCell<Option<mpsc::Sender<()>>>>) {
     if let Some(told) = hook.with(|hook| hook.borrow_mut().take()) {
-        told.send(()).expect("the test listens");
+        // Not every case listens to every hook.
+        drop(told.send(()));
+    }
+}
+
+thread_local! {
+    /// Told when this thread checks the write of a note, which then waits to
+    /// be let go.
+    static CHECKS: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Stops the write of a note where it has been let into its room and has not
+/// derived anything yet.
+#[allow(clippy::unnecessary_wraps, reason = "the validator signature")]
+fn pause_in_check(_: &ProposedState<'_>, _: bool) -> Result<(), String> {
+    if let Some((checks, goes_on)) = CHECKS.with(|hook| hook.borrow_mut().take()) {
+        checks.send(()).expect("the test listens");
+        // Goes on when the test lets it, or when the test is gone.
+        let _gone = goes_on.recv();
+    }
+    Ok(())
+}
+
+myko::inventory::submit! {
+    MutationValidatorRegistration {
+        validate_reversal_deletes: false,
+        entity_types: &[GoNote::ENTITY_NAME_STATIC],
+        validate: pause_in_check,
+    }
+}
+
+/// A history that holds nothing. A server that has one takes the transaction
+/// gate for every write.
+struct NoHistory(myko::hyphae::Cell<Option<Arc<CommittedHistoryEvent>>, myko::hyphae::CellMutable>);
+impl HistoryReplayProvider for NoHistory {
+    fn committed_history_event(
+        &self,
+    ) -> myko::hyphae::Cell<Option<Arc<CommittedHistoryEvent>>, myko::hyphae::CellImmutable> {
+        self.0.clone().lock()
+    }
+
+    fn entity_history_page(
+        &self,
+        _: &HistoryEntityKey,
+        _: &myko::wire::QueryWindow,
+    ) -> Result<HistoryPage, String> {
+        Err("this history holds nothing".into())
+    }
+
+    fn replay_to_store(&self, _: &str, _: &HandlerRegistry) -> Result<Arc<StoreRegistry>, String> {
+        Err("this history holds nothing".into())
     }
 }
 
@@ -139,6 +253,9 @@ impl Authorizer for Policy {
             GoRoom::ENTITY_NAME_STATIC,
             GoScene::ENTITY_NAME_STATIC,
             GoCue::ENTITY_NAME_STATIC,
+            GoBook::ENTITY_NAME_STATIC,
+            GoMark::ENTITY_NAME_STATIC,
+            GoBin::ENTITY_NAME_STATIC,
         ]
         .into_iter()
         .flat_map(|entity_type| {
@@ -196,6 +313,10 @@ fn alice() -> WriteAuthority {
 }
 
 fn root() -> MykoServerContext {
+    root_with(None)
+}
+
+fn root_with(history: Option<Arc<dyn HistoryReplayProvider>>) -> MykoServerContext {
     let schema = PartitionSchema::new()
         .lifecycle::<GoRoom>()
         .partition_by::<GoScene>(|scene| {
@@ -206,6 +327,8 @@ fn root() -> MykoServerContext {
             tell(&ROUTES);
             PartitionKey::new(note.room.clone())
         })
+        .partition_by::<GoBook>(|book| PartitionKey::new(book.room.clone()))
+        .partition_by::<GoMark>(|mark| PartitionKey::new(mark.room.clone()))
         .route::<GoCue>(&[], |_, cue| {
             tell(&ROUTES);
             Some(PartitionKey::new(cue.room.clone()))
@@ -220,7 +343,7 @@ fn root() -> MykoServerContext {
         MykoServerRuntime {
             peer_clients: Arc::new(dashmap::DashMap::new()),
             event_sink: None,
-            history_replay: None,
+            history_replay: history,
         },
     )
     .with_partitions(schema)
@@ -324,7 +447,10 @@ fn start(
 
 fn through(done: &Done, who: &str) -> Result<(), PersistError> {
     done.recv_timeout(limit())
-        .unwrap_or_else(|_| panic!("{who} waits for ever"))
+        .unwrap_or_else(|ended| match ended {
+            mpsc::RecvTimeoutError::Timeout => panic!("{who} waits for ever"),
+            mpsc::RecvTimeoutError::Disconnected => panic!("{who} panicked, see above"),
+        })
 }
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -448,4 +574,193 @@ fn a_write_that_keeps_a_room_open_does_not_wait_for_the_room() {
     // The note came first or the close did, so it is written or refused.
     drop(through(&written, "the write of the note"));
     through(&closed, "the removal of the room").expect("alice may remove her room");
+}
+
+/// Room `r` of project `a` with the folder `kept`, and nothing on its way.
+fn quiet(root: &MykoServerContext) {
+    root.set(&GoProject { id: "a".into() }).expect("project");
+    let room = GoRoom {
+        id: "r".into(),
+        project_id: "a".into(),
+    };
+    root.set(&room).expect("room");
+    let folder = GoFolder {
+        id: "kept".into(),
+        project_id: "a".into(),
+    };
+    root.set(&folder).expect("folder");
+    root.settle();
+}
+
+fn cue(id: &str) -> GoCue {
+    GoCue {
+        id: id.into(),
+        room: "r".into(),
+        folder_id: "kept".into(),
+    }
+}
+
+/// Alice sets a routed row with three rows of the room under it and removes
+/// it again. The rows under it are gone when the call is over.
+fn a_cue_comes_and_goes(root: &MykoServerContext, id: &str) -> Result<(), PersistError> {
+    checked(root, MEventType::SET, Arc::new(cue(id)))?;
+    for nth in 0..3 {
+        let book = GoBook {
+            id: format!("{id}-{nth}").as_str().into(),
+            room: "r".into(),
+            cue_id: id.into(),
+        };
+        checked(root, MEventType::SET, Arc::new(book))?;
+    }
+    checked(root, MEventType::DEL, Arc::new(cue(id)))?;
+    let room = root
+        .partition(&PartitionKey::new("r"))
+        .expect("the room is open");
+    let books = room.registry.get_or_create(GoBook::ENTITY_NAME_STATIC);
+    let left = books
+        .keys_snapshot()
+        .into_iter()
+        .filter(|book| book.starts_with(id))
+        .count();
+    assert_eq!(left, 0, "the rows under a cue go with it");
+    Ok(())
+}
+
+/// A routed row is applied by the queue of its room once the gate is given
+/// back. What its removal derives there wants the gate, so the queue takes the
+/// gate before the gate of the room.
+#[test]
+fn what_a_routed_row_takes_along_takes_the_gate_before_its_room() {
+    let _serial = SERIAL.lock();
+    let root = root();
+    quiet(&root);
+    a_cue_comes_and_goes(&root, "c").expect("alice may write her cue");
+    root.settle();
+}
+
+/// The same beside two writers that hold the gate alone in the same room.
+#[test]
+fn a_routed_row_goes_with_what_is_under_it_beside_checked_writers() {
+    let _serial = SERIAL.lock();
+    let root = Arc::new(root());
+    quiet(&root);
+    let rounds = 200;
+    let remover = Arc::clone(&root);
+    let (_, _, removed) = start(move || {
+        (0..rounds).try_for_each(|round| a_cue_comes_and_goes(&remover, &format!("c{round}")))
+    });
+    let writers: Vec<_> = ["w0", "w1"]
+        .into_iter()
+        .map(|id| {
+            let writer = Arc::clone(&root);
+            let (_, _, written) = start(move || {
+                (0..rounds).try_for_each(|_| {
+                    checked(&writer, MEventType::SET, Arc::new(scene(id, "kept")))
+                })
+            });
+            written
+        })
+        .collect();
+    through(&removed, "the removal of the cues").expect("alice may remove her cues");
+    for written in &writers {
+        through(written, "a checked write").expect("alice may write her scene");
+    }
+    root.settle();
+}
+
+/// A write that no check reads can derive one that a check reads. It takes
+/// the gate before it is let into its room, and not when it derives.
+#[test]
+fn a_removal_in_a_room_takes_the_gate_before_what_it_derives_wants_it() {
+    let _serial = SERIAL.lock();
+    let root = root();
+    quiet(&root);
+    let note = GoNote {
+        id: "n".into(),
+        room: "r".into(),
+        text: "n".into(),
+    };
+    root.set(&note).expect("note");
+    let mark = GoMark {
+        id: "m".into(),
+        room: "r".into(),
+        note_id: "n".into(),
+        folder_id: "kept".into(),
+    };
+    root.set(&mark).expect("mark");
+    root.settle();
+    root.del(&note).expect("the note goes");
+    root.settle();
+}
+
+/// The same with two threads: the removal is let into its room, and a close
+/// of the room holds the gate and waits for every write that the room let in.
+#[test]
+fn a_write_that_derives_a_guarded_one_and_a_close_do_not_wait_for_each_other() {
+    let _serial = SERIAL.lock();
+    let root = Arc::new(root());
+    quiet(&root);
+    let room = GoRoom {
+        id: "r".into(),
+        project_id: "a".into(),
+    };
+    let note = GoNote {
+        id: "n".into(),
+        room: "r".into(),
+        text: "n".into(),
+    };
+    root.set(&note).expect("note");
+    let mark = GoMark {
+        id: "m".into(),
+        room: "r".into(),
+        note_id: "n".into(),
+        folder_id: "kept".into(),
+    };
+    root.set(&mark).expect("mark");
+    root.settle();
+
+    let (checks, checked_note) = mpsc::channel();
+    let (let_go, goes_on) = mpsc::channel();
+    let writer = Arc::clone(&root);
+    let (_, _, removed) = start(move || {
+        CHECKS.with(|hook| *hook.borrow_mut() = Some((checks, goes_on)));
+        writer.del(&note)
+    });
+    checked_note
+        .recv_timeout(limit())
+        .expect("the note is let in");
+    let closer = Arc::clone(&root);
+    let (_, asked, closed) = start(move || checked(&closer, MEventType::DEL, Arc::new(room)));
+    asked.recv_timeout(limit()).expect("alice removes the room");
+    std::thread::sleep(REACHES);
+    let_go.send(()).expect("the write of the note");
+    through(&removed, "the removal of the note").expect("the note goes");
+    through(&closed, "the removal of the room").expect("alice may remove her room");
+}
+
+/// A shared removal that no check reads can derive one that a check reads.
+/// With a history every write takes the transaction gate, so this one takes
+/// the access gate before it and not when it derives. An undo holds the
+/// access gate alone and then wants the transaction gate.
+#[test]
+fn a_shared_removal_takes_the_gate_before_what_it_derives_wants_it() {
+    let _serial = SERIAL.lock();
+    let history = Arc::new(NoHistory(myko::hyphae::Cell::new(None)));
+    let root = root_with(Some(history));
+    quiet(&root);
+    let tag = GoTag { id: "t".into() };
+    root.set(&tag).expect("tag");
+    let bin = GoBin {
+        id: "b".into(),
+        project_id: "a".into(),
+        tag_id: "t".into(),
+    };
+    root.set(&bin).expect("bin");
+    root.del(&tag).expect("the tag goes");
+    let bins = root.registry.get_or_create(GoBin::ENTITY_NAME_STATIC);
+    assert!(
+        bins.get_value(&Arc::from("b")).is_none(),
+        "the bin went too"
+    );
+    root.settle();
 }
