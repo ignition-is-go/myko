@@ -1990,28 +1990,32 @@ mod tests {
 
     #[test]
     fn rows_that_were_committed_together_are_each_told() {
-        use myko::hyphae::{Signal, Watchable as _};
+        use myko::hyphae::{Signal, Watchable as _, scheduler::Domain};
 
-        let provider = PostgresHistoryReplayProvider::new(PostgresConfig {
-            url: "postgres://test".to_string(),
-            table: "events".to_string(),
-            channel: "events_notify".to_string(),
-        });
+        // Of its own, so that no test beside this one waits for the batch.
+        let domain = Domain::child();
         let told = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let into = told.clone();
-        let _guard = provider.committed_history_event().subscribe(move |signal| {
-            if let Signal::Value(value) = signal
-                && let Some(event) = value.as_ref()
-                && let Ok(mut told) = into.lock()
-            {
-                told.push(event.row_id);
-            }
-        });
-        myko::hyphae::batch(|| {
-            for id in 1..=3 {
-                let row = format!("item-{id}");
-                provider.observe_committed(HistoryEntityKey::new("TestItem", row), id);
-            }
+        domain.enter(|| {
+            let provider = PostgresHistoryReplayProvider::new(PostgresConfig {
+                url: "postgres://test".to_string(),
+                table: "events".to_string(),
+                channel: "events_notify".to_string(),
+            });
+            let into = told.clone();
+            let _guard = provider.committed_history_event().subscribe(move |signal| {
+                if let Signal::Value(value) = signal
+                    && let Some(event) = value.as_ref()
+                    && let Ok(mut told) = into.lock()
+                {
+                    told.push(event.row_id);
+                }
+            });
+            domain.batch(|| {
+                for id in 1..=3 {
+                    let row = format!("item-{id}");
+                    provider.observe_committed(HistoryEntityKey::new("TestItem", row), id);
+                }
+            });
         });
         assert_eq!(told.lock().ok().as_deref(), Some(&vec![1, 2, 3]));
     }
