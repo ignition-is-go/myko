@@ -23,7 +23,7 @@ use std::{
 
 use myko::{
     graph::{Direction, GraphClientTraversals as _, TraversalReportOptions, TraversalResult},
-    hyphae::{Cell, CellImmutable, Gettable as _, scheduler::Domain},
+    hyphae::{Cell, CellImmutable, Gettable as _, MapDiff, scheduler::Domain},
     prelude::{GraphQuerying as _, Reporting as _},
     report::ReportContext,
     search::{EntitySearch, EntitySearchResult},
@@ -137,14 +137,16 @@ fn walk_now(reader: &ReportContext, n: usize, max_nodes: usize) -> TraversalResu
 /// The rows that a write reads while it is delivered, beside `answers` open
 /// searches or traversals of one reader.
 fn rows_read(kind: &str, answers: usize, write: impl Fn(&MykoServerContext)) -> usize {
-    let (_server, ctx) = world(answers * DIRS * 4);
+    let docs = answers * DIRS * 4;
+    let (_server, ctx) = world(docs);
     let reader = context(&ctx, "r", &on_teams(&[0]));
     let mut searches: Vec<Cell<Arc<EntitySearchResult>, CellImmutable>> = Vec::new();
     let mut walks = Vec::new();
     for n in 0..answers {
         if kind == "search" {
-            // A limit of its own makes it an answer of its own.
-            let query = EntitySearch::for_type_with_limit::<VrDoc>("needle", 3 + n);
+            // Every doc is found. A limit of its own makes it an answer of its
+            // own.
+            let query = EntitySearch::for_type_with_limit::<VrDoc>("needle", docs + n);
             searches.push(reader.report(query));
         } else {
             walks.push(walk_from(&reader, n * DIRS * 4, 2));
@@ -165,13 +167,14 @@ fn rows_read(kind: &str, answers: usize, write: impl Fn(&MykoServerContext)) -> 
     read.load(Ordering::SeqCst)
 }
 
-/// A new row, a row that nobody found, and an edge between rows where nobody
-/// walked. The number of open answers makes no difference to any of them.
+/// A new row, a row that nobody found, an edge between rows where nobody
+/// walked, and a new text for a row that is found and stays where it is. The
+/// number of open answers makes no difference to any of them.
 #[test]
 fn a_change_that_no_answer_rests_on_costs_none_of_them_anything() {
     let _alone = alone();
     type Write = fn(&MykoServerContext);
-    let writes: [(&str, Write); 3] = [
+    let writes: [(&str, Write); 4] = [
         ("a new row", |ctx| ctx.set(&doc(9000, 0, false)).unwrap()),
         ("a row that moves", |ctx| {
             ctx.set(&doc(9001, 0, false)).unwrap();
@@ -181,6 +184,11 @@ fn a_change_that_no_answer_rests_on_costs_none_of_them_anything() {
             ctx.set(&doc(9002, 0, false)).unwrap();
             ctx.set(&doc(9003, 0, false)).unwrap();
             ctx.set(&arc(900, 0, 9002, 9003)).unwrap();
+        }),
+        ("a new text", |ctx| {
+            let mut found = doc(0, 0, false);
+            found.text.push_str(" again");
+            ctx.set(&found).unwrap();
         }),
     ];
     for kind in ["search", "walk"] {
@@ -200,6 +208,54 @@ fn a_moved_row_is_looked_at_by_the_traversals_that_met_it() {
     let few = rows_read("walk", 4, write);
     let many = rows_read("walk", 40, write);
     assert_eq!(few, many);
+}
+
+/// The parent of a row brings it into reach, a traversal opens and meets the
+/// row, and the parent takes it back, all in one batch. Whoever compares the
+/// place of the row before the batch with the one after it sees no move.
+#[test]
+fn a_row_that_goes_back_in_the_batch_of_a_walk_is_not_in_its_answer() {
+    let _alone = alone();
+    let (_server, ctx) = world(DIRS * 4);
+    let reader = context(&ctx, "r", &on_teams(&[0]));
+    ctx.set(&doc(DIRS, 1, false)).unwrap();
+    Domain::root().flush();
+    // Somebody asked for the row before, so its place is known.
+    let before = walk_from(&reader, 0, 16);
+    let walk = myko::hyphae::batch(|| {
+        ctx.set(&dir(1, 0)).unwrap();
+        let walk = walk_from(&reader, 0, 15);
+        ctx.set(&dir(1, 1)).unwrap();
+        walk
+    });
+    Domain::root().flush();
+    assert_eq!(*walk.get(), walk_now(&reader, 0, 15));
+    assert_eq!(*before.get(), walk_now(&reader, 0, 16));
+}
+
+/// An edge goes and comes back while its removal is still being delivered.
+/// The answer without the edge is on its way then, and the one with it has to
+/// follow it, though it is the one that the reader still has.
+#[test]
+fn an_edge_that_comes_back_during_a_delivery_is_in_the_answer() {
+    let _alone = alone();
+    let (_server, ctx) = world(DIRS * 4);
+    let reader = context(&ctx, "r", &on_teams(&[0]));
+    let walk = walk_from(&reader, 0, 16);
+    let whole = walk.get();
+    assert!(!whole.edge_ids.is_empty());
+    let edge = arc(DIRS, 0, 0, DIRS);
+    let edges = ctx.registry.get_or_create("VrArc");
+    let (back, again) = (ctx.clone(), edge.clone());
+    let guard = edges.subscribe_diffs(move |diff| {
+        if matches!(diff, MapDiff::Remove { .. }) {
+            back.set(&again).unwrap();
+        }
+    });
+    myko::hyphae::batch(|| ctx.del(&edge)).unwrap();
+    Domain::root().flush();
+    drop(guard);
+    assert_eq!(walk.get(), whole);
 }
 
 struct Open {

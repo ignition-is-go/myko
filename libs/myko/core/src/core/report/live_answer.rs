@@ -5,12 +5,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use hyphae::{Cell, CellImmutable, CellMutable, Gettable, Mutable, Watchable, WeakCell};
+use hyphae::{Cell, CellImmutable, CellMutable, Mutable, Watchable, WeakCell};
 
-use crate::{
-    relationship::AncestryIndex,
-    store::{EntityStore, StoreRegistry},
-};
+use crate::{relationship::AncestryIndex, store::StoreRegistry};
 
 struct LiveAnswer<T, F> {
     make: F,
@@ -22,6 +19,8 @@ struct LiveAnswer<T, F> {
 struct Shown<T> {
     /// Which answer is out, counted as they were begun.
     begun: u64,
+    /// That answer. The cell can have it later, when a batch around it closes.
+    last: Option<Arc<T>>,
     out: Option<WeakCell<Arc<T>, CellMutable>>,
 }
 
@@ -33,8 +32,12 @@ where
     /// The first answer, in the cell that gets the later ones.
     fn begin(&self) -> Cell<Arc<T>, CellMutable> {
         let before = self.begun.load(Ordering::SeqCst);
-        let out = Cell::new(Arc::new((self.make)()));
-        self.lock().out = Some(out.downgrade());
+        let first = Arc::new((self.make)());
+        let out = Cell::new(first.clone());
+        let mut shown = self.lock();
+        shown.last = Some(first);
+        shown.out = Some(out.downgrade());
+        drop(shown);
         if self.begun.load(Ordering::SeqCst) != before {
             // It found no cell to go to.
             self.refresh();
@@ -57,11 +60,13 @@ where
             return;
         }
         shown.begun = begun;
+        if shown.last.as_ref() == Some(&answer) {
+            return;
+        }
+        shown.last = Some(answer.clone());
         // So two of them go out in the order in which they were begun.
         hyphae::batch(move || {
-            if out.get() != answer {
-                out.set(answer);
-            }
+            out.set(answer);
             drop(shown);
         });
     }
@@ -71,12 +76,10 @@ where
     }
 }
 
-/// What `make` says, now and after each delivered change of `rows` and each
-/// one after which a row of `types` can sit elsewhere. `make` reads the stores
-/// itself.
+/// What `make` says, now and after each delivered change after which a row of
+/// `types` can sit elsewhere. `make` reads the stores itself.
 pub fn live_answer<'a, T>(
     registry: &Arc<StoreRegistry>,
-    rows: Option<&EntityStore>,
     types: impl IntoIterator<Item = &'a str>,
     make: impl Fn() -> T + Send + Sync + 'static,
 ) -> Cell<Arc<T>, CellImmutable>
@@ -88,10 +91,11 @@ where
         begun: AtomicU64::new(0),
         shown: Mutex::new(Shown {
             begun: 0,
+            last: None,
             out: None,
         }),
     });
-    let mut woken: Vec<_> = types
+    let woken: Vec<_> = types
         .into_iter()
         .filter_map(|entity_type| AncestryIndex::of(registry, entity_type))
         .map(|places| {
@@ -99,13 +103,47 @@ where
             places.noted().subscribe(move |_| live.refresh())
         })
         .collect();
-    if let Some(rows) = rows {
-        let live = live.clone();
-        woken.push(rows.subscribe_diffs(move |_| live.refresh()));
-    }
     let out = live.begin();
     for guard in woken {
         out.own(guard);
     }
     out.lock()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use hyphae::Gettable as _;
+
+    use super::*;
+
+    /// An answer goes back to what it was before the one between is out.
+    #[test]
+    fn an_answer_that_goes_back_within_a_batch_is_the_last_one() {
+        let now = Arc::new(AtomicBool::new(false));
+        let live = LiveAnswer {
+            make: {
+                let now = now.clone();
+                move || now.load(Ordering::SeqCst)
+            },
+            begun: AtomicU64::new(0),
+            shown: Mutex::new(Shown {
+                begun: 0,
+                last: None,
+                out: None,
+            }),
+        };
+        let out = live.begin();
+        hyphae::batch(|| {
+            for next in [true, false] {
+                now.store(next, Ordering::SeqCst);
+                live.refresh();
+            }
+        });
+        assert_eq!(out.get(), Arc::new(false));
+        now.store(true, Ordering::SeqCst);
+        live.refresh();
+        assert_eq!(out.get(), Arc::new(true));
+    }
 }

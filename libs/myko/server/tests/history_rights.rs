@@ -625,8 +625,11 @@ async fn an_event_that_comes_before_the_page_is_judged_with_it() -> TestResult {
         *watched.before.lock().unwrap() = Some(Box::new(move || {
             history.record(&scene("a1", "b", "SECRET"), MEventType::SET);
         }));
-        let mut reader = Reader::open_at(&t, "alice", SCENE, "a1", offset, 10).await?;
-        assert_eq!(reader.page().await?.total, 0, "from {offset} on");
+        // A page that a report reads is judged once. Nothing corrects it.
+        let window = QueryWindow { offset, limit: 10 };
+        let key = HistoryEntityKey::new(SCENE, "a1");
+        let got = report_of(&t, "alice")?.entity_history_page(&key, &window)?;
+        assert_eq!(got, NONE, "from {offset} on");
     }
     Ok(())
 }

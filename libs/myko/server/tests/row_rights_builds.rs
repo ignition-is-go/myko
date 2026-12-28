@@ -977,6 +977,42 @@ fn a_one_shot_read_has_a_row_that_was_written_meanwhile() {
     assert_eq!(once, rows(&[("m1", "new"), ("m2", "m2")]));
 }
 
+/// [`BrWrittenMeanwhile`] over the rows of the stores, as a generated query
+/// takes them.
+#[myko::myko_query(VrDoc)]
+pub struct BrStoredMeanwhile {}
+impl QueryHandler for BrStoredMeanwhile {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let taken = ctx
+            .query_context
+            .__stored()
+            .get_or_create("VrDoc")
+            .snapshot();
+        if let Some(stores) = STORES.take() {
+            stores.set(&doc("m1", "mine", "new")).unwrap();
+        }
+        let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        for (id, row) in taken {
+            drop(out.insert(id, row));
+        }
+        Some(out.lock())
+    }
+}
+
+#[test]
+fn a_one_shot_read_of_stored_rows_has_one_that_was_written_meanwhile() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    STORES.set(Some(ctx.clone()));
+    let got = once(&ctx, BrStoredMeanwhile {}, &reader);
+    assert_eq!(got, rows(&[("m1", "new"), ("m2", "m2")]));
+}
+
 /// The ids and texts that a one-shot read gives.
 fn once<Q>(ctx: &MykoServerContext, query: Q, reader: &ReportContext) -> BTreeMap<String, String>
 where

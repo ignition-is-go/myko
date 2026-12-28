@@ -289,7 +289,6 @@ impl ReportHandler for EventsForTransaction {
         let types = events.judged_types(&read);
         crate::report::live_answer(
             &server.registry,
-            None,
             types.iter().map(String::as_str),
             move || Ok(events.readable(&mut read.clone())),
         )

@@ -96,11 +96,19 @@ fn commit_notices_come_once_and_in_order() {
             });
         });
         is_open.recv().unwrap();
-        let writer = scope.spawn(|| {
-            ctx.batch_set(&leaves("held", 300)).unwrap();
-            store.flush().unwrap();
+        let (wrote, is_stored) = mpsc::channel();
+        let writer = scope.spawn({
+            let (ctx, store) = (&ctx, &store);
+            move || {
+                ctx.batch_set(&leaves("held", 300)).unwrap();
+                store.flush().unwrap();
+                wrote.send(()).unwrap();
+            }
         });
-        // Long enough for the notices to be made while the batch is open.
+        is_stored
+            .recv_timeout(LIMIT / 2)
+            .expect("a batch of another thread kept the write waiting");
+        // The notices follow the flush on a thread of their own.
         std::thread::sleep(Duration::from_millis(500));
         end.send(()).unwrap();
         writer.join().unwrap();
