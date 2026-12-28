@@ -258,7 +258,10 @@ impl CommandContext {
             ));
         }
 
-        let query = self.server_ctx.edges::<E>();
+        let query = self
+            .server_ctx
+            .edges::<E>()
+            .readable_by(&self.reader().read_access());
         let result = scope.map_or_else(
             || query.one_between(a, b),
             |scope| query.one_between_in_scope(scope, a, b),
@@ -385,6 +388,12 @@ impl CommandContext {
             }
         }
 
+        // The caller is told of the edges that it sees, and makes those exact.
+        let gate = crate::query::EdgeGate::new(
+            E::ENTITY_NAME_STATIC,
+            &self.reader().read_access(),
+            &self.server_ctx.registry,
+        );
         for _ in 0..64 {
             let generation = graph.generation();
             let ids = graph.edge_ids_at(E::ENTITY_NAME_STATIC, position, endpoint);
@@ -394,7 +403,10 @@ impl CommandContext {
                 .get(E::ENTITY_NAME_STATIC)
                 .map_or_else(HashMap::new, |store| {
                     ids.into_iter()
-                        .filter_map(|id| store.get_value(&id))
+                        .filter_map(|id| {
+                            gate.as_ref()
+                                .map_or_else(|| store.get_value(&id), |gate| gate.stored(&id))
+                        })
                         .filter_map(|item| downcast_any_item_arc::<E>(&item, "graph endpoint sync"))
                         .filter(|edge| {
                             edge.scope()

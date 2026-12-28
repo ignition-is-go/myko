@@ -19,6 +19,8 @@
 
 use std::sync::Arc;
 
+use hyphae::MapExt as _;
+
 use crate::{
     core::capability::Searching,
     item::Eventable,
@@ -97,12 +99,12 @@ impl ReportHandler for EntitySearch {
         &self,
         ctx: ReportContext,
     ) -> impl hyphae::Materialize<Arc<Self::Output>, hyphae::Definite> {
-        // Perform search via ReportContext (sync call)
-        let ids = ctx.search(&self.entity_type, &self.query, self.limit);
-
-        // Create an immutable cell with the search result
-        // Note: This report returns a single result and doesn't update reactively.
-        // For reactive search, you would need to subscribe to entity changes.
-        hyphae::Cell::new(Arc::new(EntitySearchResult { ids })).lock()
+        // Rows that start to match later are not added.
+        ctx.search_answer(&self.entity_type, &self.query, self.limit)
+            .map(|ids| {
+                Arc::new(EntitySearchResult {
+                    ids: ids.as_ref().clone(),
+                })
+            })
     }
 }

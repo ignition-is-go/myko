@@ -6,6 +6,7 @@
 // remains removed in favor of the unified report API.
 pub mod export_tree;
 mod handler;
+mod live_answer;
 mod registration;
 mod request;
 mod traits;
@@ -23,6 +24,7 @@ pub type ReportStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 // to call live_report — only the server-side compute is native-gated.
 pub use export_tree::{EntityTreeExport, ExportEntityTree, ExportedEntity, WrittenAt};
 pub use handler::{ReportContext, ReportHandler};
+pub(crate) use live_answer::live_answer;
 // Re-export registration types (server-only)
 pub use registration::{
     AnyOutput, ReportCellFactory, ReportFactory, ReportParseFn, ReportRegistration,

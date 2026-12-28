@@ -719,6 +719,15 @@ where
     let query: crate::query::QueryRequest<Q> =
         crate::common::downcast::downcast_request(any_ref, "graph related window payload")?;
     let endpoint = endpoint(&query.query).map_err(|error| error.to_string())?;
+    if request
+        .read_access()
+        .filtering(T::Entity::ENTITY_NAME_STATIC)
+        .is_some()
+    {
+        // This page follows the edges and judges no row. So the page of a
+        // restricted caller is taken from the whole answer, which is judged.
+        return Ok(None);
+    }
     let query_context = std::sync::Arc::new(crate::query::QueryContext { req: request });
     let related = crate::query::QueryBuildContext::new(query_context, registry, Some(server))
         .graph_related_at::<E, T>(positions.0, &endpoint, positions.1)?;
@@ -748,6 +757,15 @@ where
     let query: crate::query::QueryRequest<Q> =
         crate::common::downcast::downcast_request(any_ref, "graph neighbor window payload")?;
     let endpoint = endpoint(&query.query).map_err(|error| error.to_string())?;
+    if request
+        .read_access()
+        .filtering(T::Entity::ENTITY_NAME_STATIC)
+        .is_some()
+    {
+        // This page follows the edges and judges no row. So the page of a
+        // restricted caller is taken from the whole answer, which is judged.
+        return Ok(None);
+    }
     let query_context = std::sync::Arc::new(crate::query::QueryContext { req: request });
     let neighbors = crate::query::QueryBuildContext::new(query_context, registry, Some(server))
         .graph_neighbors_at::<E, T>(&endpoint)?;
@@ -1166,10 +1184,21 @@ fn collect_bulk_target_actions(
     removals: &mut Vec<Arc<str>>,
 ) {
     match diff {
-        // Bulk installation hydrates the referenced IDs directly after the
-        // subscription is live. Scanning the entire store here made dense
-        // graph views pay for every unrelated entity before doing that work.
-        hyphae::MapDiff::Initial { .. } => {}
+        // The first one comes before the guard is held. Bulk installation
+        // hydrates the referenced IDs directly after the subscription is
+        // live. Scanning the entire store here made dense graph views pay for
+        // every unrelated entity before doing that work.
+        hyphae::MapDiff::Initial { .. } if state.bulk_target_guard.is_none() => {}
+        // A later one replaces all rows of the store.
+        hyphae::MapDiff::Initial { entries } => {
+            let mut gone = state.targets.keys().cloned().collect::<HashSet<_>>();
+            for (key, value) in entries {
+                if gone.remove(key) {
+                    upserts.push((key.clone(), value.clone()));
+                }
+            }
+            removals.extend(gone);
+        }
         hyphae::MapDiff::Insert { key, value }
         | hyphae::MapDiff::Update {
             key,
@@ -1267,13 +1296,15 @@ fn install_bulk_target_subscription(
             Vec::new()
         }
     };
-    let entries = target_ids
-        .into_iter()
-        .filter_map(|target_id| store.get_value(&target_id).map(|value| (target_id, value)))
-        .collect::<Vec<_>>();
-    if !entries.is_empty() {
-        output_for_hydration.insert_many(entries);
+    let mut entries = Vec::new();
+    let mut gone = Vec::new();
+    for target_id in target_ids {
+        match store.get_value(&target_id) {
+            Some(value) => entries.push((target_id, value)),
+            None => gone.push(target_id),
+        }
     }
+    apply_related_output_actions(&output_for_hydration, gone, entries);
     drop(guard);
 }
 
@@ -2738,11 +2769,13 @@ impl GraphIndex {
                     && let Some(existing_id) = existing_ids
                         .conflicting_id_ignoring(candidate.id().as_ref(), ignored_pair_ids)
                 {
-                    bail!(
-                        "{} pair is already occupied by edge {}",
-                        registration.edge_type,
-                        existing_id
+                    // Whoever writes may not be allowed to read that edge.
+                    tracing::debug!(
+                        edge_type = registration.edge_type,
+                        %existing_id,
+                        "refused an edge whose pair is occupied"
                     );
+                    bail!("{} pair is already occupied", registration.edge_type);
                 }
             }
             Ok(())
@@ -2803,6 +2836,26 @@ impl GraphIndex {
             self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored, &with_it)?;
         }
         Ok(())
+    }
+
+    /// The refusal to delete `endpoint` while `edge_id` joins it. It does not
+    /// name the edge, since whoever deletes may not be allowed to read it.
+    fn still_joined(
+        endpoint: &EntityRef,
+        edge_type: &str,
+        edge_id: &str,
+        position: EndPosition,
+    ) -> anyhow::Error {
+        tracing::debug!(
+            edge_type,
+            edge_id,
+            "refused to delete an endpoint of an edge"
+        );
+        anyhow::anyhow!(
+            "cannot delete {}:{}; a {edge_type} edge is incident at {position:?}",
+            endpoint.entity_type,
+            endpoint.id,
+        )
     }
 
     /// Validate reservations that conflict only within one not-yet-reduced batch.
@@ -3141,14 +3194,7 @@ impl GraphIndex {
                     match policy {
                         EndpointDeletePolicy::RestrictEndpointDelete => {
                             if let Some(id) = ids.first() {
-                                bail!(
-                                    "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                                    endpoint.entity_type,
-                                    endpoint.id,
-                                    edge_type,
-                                    id,
-                                    position
-                                );
+                                return Err(Self::still_joined(endpoint, edge_type, id, position));
                             }
                         }
                         EndpointDeletePolicy::CascadeEdge => match ids {
@@ -3196,14 +3242,14 @@ impl GraphIndex {
                         continue;
                     }
                     match policy {
-                        EndpointDeletePolicy::RestrictEndpointDelete => bail!(
-                            "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                            endpoint.entity_type,
-                            endpoint.id,
-                            edge_type,
-                            indexed.id,
-                            position
-                        ),
+                        EndpointDeletePolicy::RestrictEndpointDelete => {
+                            return Err(Self::still_joined(
+                                endpoint,
+                                edge_type,
+                                &indexed.id,
+                                position,
+                            ));
+                        }
                         EndpointDeletePolicy::CascadeEdge => {
                             cascade.insert((*edge_type, indexed.id.clone()));
                         }
@@ -4565,6 +4611,34 @@ pub struct TraversalResult {
 }
 
 crate::register_typegen_type!(Direction, TraversalPath, TraversalResult);
+
+/// What `walk` finds, now and after each change of the edges `E`. For a
+/// caller that does not see every edge also after each change that can move
+/// an edge or a node into or out of its reach.
+#[doc(hidden)]
+pub fn live_traversal<E: GraphEdge>(
+    ctx: crate::report::ReportContext,
+    walk: impl Fn(&crate::report::ReportContext) -> TraversalResult + Send + Sync + 'static,
+) -> hyphae::Cell<Arc<TraversalResult>, hyphae::CellImmutable> {
+    use crate::core::capability::{RegistryScoped as _, RequestScoped as _};
+    use hyphae::{MapExt as _, Materialize as _};
+
+    let registry = ctx.__registry().clone();
+    let edges = registry.get_or_create(E::ENTITY_NAME_STATIC);
+    let read = ctx.__request().read_access();
+    match crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, &read, &registry) {
+        None => edges
+            .diffs()
+            .map(move |_| Arc::new(walk(&ctx)))
+            .materialize(),
+        Some(gate) => crate::report::live_answer(
+            &registry,
+            Some(edges.as_ref()),
+            gate.judged_types(),
+            move || walk(&ctx),
+        ),
+    }
+}
 
 impl TraversalResult {
     #[must_use]
@@ -7045,6 +7119,17 @@ mod tests {
 
         assert!(context.del(&edges[0]).is_ok());
         assert_eq!(view.snapshot().len(), neighbors.len().saturating_sub(2));
+
+        // A store can lose all its rows in one change, which names none.
+        article_store.apply_diff_owned(hyphae::MapDiff::Initial {
+            entries: vec![(neighbors[2].id(), Arc::new(neighbors[2].clone()))],
+        });
+        let left: Vec<_> = view.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(left, [neighbors[2].id()]);
+        article_store.apply_diff_owned(hyphae::MapDiff::Initial {
+            entries: Vec::new(),
+        });
+        assert!(view.snapshot().is_empty());
     }
 
     #[test]

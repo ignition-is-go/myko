@@ -264,7 +264,10 @@ pub struct EventContainer {
     pub event: crate::wire::MEvent,
 }
 
-/// Report that returns events for a specific transaction.
+/// Report that returns the events of one of the caller's own transactions.
+///
+/// An event of a protected type is among them while the caller may have the
+/// history of its row, see [`crate::query::EntityHistory`].
 #[myko_macros::myko_report(Result<Vec<MEvent>, String>)]
 pub struct EventsForTransaction {
     pub transaction_id: String,
@@ -274,11 +277,22 @@ impl ReportHandler for EventsForTransaction {
     type Output = Result<Vec<crate::wire::MEvent>, String>;
 
     fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
-        Cell::new(Arc::new(super::undo::own_history(
-            &ctx,
-            &self.transaction_id,
-        )))
-        .lock()
+        use crate::core::capability::{RequestScoped as _, ServerScoped as _};
+        let history = super::undo::own_history(&ctx, &self.transaction_id);
+        let read = ctx.__request().read_access();
+        let events = match history {
+            Ok(events) if read.partition().is_some() => events,
+            all_or_error => return Cell::new(Arc::new(all_or_error)).lock(),
+        };
+        let server = ctx.__server_ctx();
+        let events = crate::server::EventsByRow::new(server, events, &read);
+        let types = events.judged_types(&read);
+        crate::report::live_answer(
+            &server.registry,
+            None,
+            types.iter().map(String::as_str),
+            move || Ok(events.readable(&mut read.clone())),
+        )
     }
 }
 
@@ -436,8 +450,24 @@ impl ReportHandler for GetPersistHealth {
 // Interrupted commands
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Whether the caller of `read` may be told of `row`. A type that this server
+/// does not know can be protected where it is known.
+#[cfg(not(target_arch = "wasm32"))]
+fn may_name(
+    server: &crate::server::MykoServerContext,
+    row: &crate::graph::EntityRef,
+    read: &mut crate::query::ReadAccess,
+) -> bool {
+    let entity_type = &*row.entity_type;
+    if read.filtering(entity_type).is_none() {
+        return server.handler_registry.item_parser(entity_type).is_some();
+    }
+    crate::query::readable_id(entity_type, &row.id, read, &server.registry).is_some()
+}
+
 /// The commands that a crash interrupted, the oldest first, also those that an
-/// operator has dealt with.
+/// operator has dealt with. Of the rows that a command wrote, a caller gets
+/// those that it may read now.
 #[myko_macros::myko_report(Vec<crate::server::InterruptedCommand>)]
 pub struct GetInterruptedCommands {}
 
@@ -446,9 +476,20 @@ impl ReportHandler for GetInterruptedCommands {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
-        let server = Arc::clone(crate::core::capability::ServerScoped::__server_ctx(&ctx));
+        use crate::core::capability::{RequestScoped as _, ServerScoped as _};
+        let server = Arc::clone(ctx.__server_ctx());
+        let read = ctx.__request().read_access();
         interval(Duration::from_secs(1))
-            .map(move |_tick| Arc::new(server.interrupted_commands()))
+            .map(move |_tick| {
+                let mut commands = server.interrupted_commands();
+                let mut read = read.clone();
+                if read.partition().is_some() {
+                    for command in &mut commands {
+                        command.rows.retain(|row| may_name(&server, row, &mut read));
+                    }
+                }
+                Arc::new(commands)
+            })
             .deduped()
     }
 

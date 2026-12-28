@@ -241,10 +241,11 @@ fn a_build_over_the_history_gives_the_stored_rows_its_reader_may_read() {
 
     // An older version is no stored row, and `p2` is out of reach.
     assert_eq!(ask(), rows(&[("p1", "two")]));
-    // Who gives the history as a type that nothing protects lets it out.
+    // Also as a type that nothing protects, a build has of the history only
+    // what its reader may read.
     let lines = reader.query_map_untyped(HbVersionLines {});
-    let all = [("p1", "two"), ("p1-1", "one"), ("p2", "hidden")];
-    assert_eq!(held(&lines), rows(&all));
+    let mine = [("p1", "two"), ("p1-1", "one")];
+    assert_eq!(held(&lines), rows(&mine));
 
     // The step that brings `p2` within reach gives it a new text. An answer
     // from before has only the old one.
