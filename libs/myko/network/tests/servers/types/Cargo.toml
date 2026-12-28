@@ -1,0 +1,22 @@
+[package]
+name = "two-servers-types"
+version = "1.0.0"
+edition = "2024"
+description = "Test only: the types that both programs of the two-server test know, and what runs them"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+flume.workspace = true
+myko.workspace = true
+myko-network.workspace = true
+myko-node-store.workspace = true
+myko-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.23", features = ["fmt"] }

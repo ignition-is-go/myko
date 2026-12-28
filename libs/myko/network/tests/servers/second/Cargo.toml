@@ -1,0 +1,13 @@
+[package]
+name = "two-servers-second"
+version = "1.0.0"
+edition = "2024"
+description = "Test only: the program of the two-server test that knows only the types both have"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+two-servers-types = { path = "../types" }

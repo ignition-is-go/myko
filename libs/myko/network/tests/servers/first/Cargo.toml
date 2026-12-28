@@ -1,0 +1,16 @@
+[package]
+name = "two-servers-first"
+version = "1.0.0"
+edition = "2024"
+description = "Test only: the program of the two-server test that has a type of its own"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+myko.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+two-servers-types = { path = "../types" }

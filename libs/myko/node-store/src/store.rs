@@ -2761,6 +2761,11 @@ impl<J: Journal> Opener<J> {
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each says one thing that the next commit or the next sleep asks, and none follows \
+              from another"
+)]
 struct Worker<J: Journal> {
     net: Net<Shared<J>, NodeKey>,
     opener: Opener<J>,
@@ -3848,11 +3853,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
         };
         // What peers sent goes into the same commit.
-        let heard = self.hear();
-        if heard.is_err() {
+        let peers = self.hear();
+        if peers.is_err() {
             self.answer_access(&Err("the store could not write it".to_owned()));
         }
-        heard?;
+        peers?;
         let flushed = self.opener.journal.flush_records(notes);
         self.committing = self.committing.saturating_add(started.elapsed());
         if flushed.is_err() {
@@ -4188,14 +4193,17 @@ impl Counting {
                 let position = position.ok_or_else(|| unplaced(&id))?.get();
                 let is_own = ChainId::of(&key, &root) == chain;
                 let mut counts = self.counts.write();
-                if let Some(said) = counts.of_record(&record, (position, root, is_own)) {
+                let said = counts.of_record(&record, (position, root, is_own));
+                if let Some(said) = said {
                     if !is_own && let Some(row) = &said.id {
                         let row = (root, said.ty.plain(), Arc::clone(row));
                         self.touched.insert(row);
                     }
                     counts.take(said, &mut turned);
                     changed |= !is_own && counts.counts(position);
+                    drop(counts);
                 } else {
+                    drop(counts);
                     self.stated |= is_statement(&record);
                 }
             }

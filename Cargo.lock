@@ -5717,6 +5717,7 @@ dependencies = [
  "myko-node-store",
  "myko-peer",
  "myko-server",
+ "serde_json",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -10726,6 +10727,39 @@ dependencies = [
  "rand 0.9.5",
  "sha1",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "two-servers-first"
+version = "1.0.0"
+dependencies = [
+ "myko",
+ "serde",
+ "serde_json",
+ "two-servers-types",
+]
+
+[[package]]
+name = "two-servers-second"
+version = "1.0.0"
+dependencies = [
+ "two-servers-types",
+]
+
+[[package]]
+name = "two-servers-types"
+version = "1.0.0"
+dependencies = [
+ "flume 0.11.1",
+ "myko",
+ "myko-network",
+ "myko-node-store",
+ "myko-server",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

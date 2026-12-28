@@ -51,10 +51,7 @@ pub fn encode(offer: &Offer) -> Vec<u8> {
 }
 
 const fn is_sent(part: &Part) -> bool {
-    matches!(
-        part,
-        Part::All | Part::Of(Scope::Root) | Part::Of(Scope::Type(_))
-    )
+    matches!(part, Part::All | Part::Of(Scope::Root | Scope::Type(_)))
 }
 
 /// Reads what [`encode`] wrote.

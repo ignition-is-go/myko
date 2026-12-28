@@ -28,6 +28,8 @@ use crate::{
 
 type Reply = flume::Sender<Result<(), String>>;
 type StoreDriver<J> = Box<dyn Driver<Shared<J>, NodeKey>>;
+/// The hub that a network did not take, when it gave it back, and why.
+type NotJoined<J> = (Option<Box<StoreHub<J>>>, String);
 
 /// What a network is given of the store when it takes the hub over.
 pub(super) fn start(key: &NodeKey, gate: &Arc<Gate>) -> Start {
@@ -44,7 +46,7 @@ pub(super) fn join<J: Journal + Send + 'static>(
     network: Asked,
     hub: StoreHub<J>,
     start: Start,
-) -> Result<StoreDriver<J>, (Option<Box<StoreHub<J>>>, String)> {
+) -> Result<StoreDriver<J>, NotJoined<J>> {
     match network.downcast::<Box<dyn JoinFor<Shared<J>, NodeKey>>>() {
         Ok(network) => network.join_for(hub, start),
         Err(_) => Err((
@@ -327,7 +329,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 
     /// Says what the node knows of its peers and of the roots it copies.
-    pub(super) fn say_health(&mut self) -> Result<(), JournalError> {
+    pub(super) fn say_health(&self) -> Result<(), JournalError> {
         let hub = self.net.hub();
         let node = hub.node();
         let mut health = NetworkHealth {

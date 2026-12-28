@@ -23,6 +23,9 @@ members = [
   "libs/myko/iroh",
   "libs/myko/peer",
   "libs/myko/network",
+  "libs/myko/network/tests/servers/types",
+  "libs/myko/network/tests/servers/first",
+  "libs/myko/network/tests/servers/second",
 
   "libs/autosocket",
 ]

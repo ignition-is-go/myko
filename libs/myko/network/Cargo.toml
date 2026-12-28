@@ -28,6 +28,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 myko-server.workspace = true
+serde_json.workspace = true
 
 [features]
 # flux runs every crate's tests with `--features ci`.
