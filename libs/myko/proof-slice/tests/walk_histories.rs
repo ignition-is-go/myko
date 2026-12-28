@@ -198,6 +198,9 @@ struct Tally {
     crossed: u64,
     /// Walks that were broken off when nothing was lacking any more.
     healed: u64,
+    /// Parts that stay unsure for an entry that was handed on without the one
+    /// before it, in a chain that no receipt names.
+    loose: u64,
     /// The removals that a receipt named and that were not held.
     unheld: u64,
     /// The replies that a source gave without being asked and that were taken.
@@ -257,6 +260,7 @@ impl Tally {
             (&mut self.through, other.through),
             (&mut self.unheld, other.unheld),
             (&mut self.healed, other.healed),
+            (&mut self.loose, other.loose),
             (&mut self.unknown, other.unknown),
             (&mut self.messages, other.messages),
             (&mut self.decided, other.decided),
@@ -1614,7 +1618,7 @@ impl History {
                 && let Some(Content::Receipt(receipt)) = content_of(held)
                 && let Some(head) = receipt.head_in(&chain)
             {
-                is_named |= Some(head.number) >= entry.header().number();
+                is_named |= self.is_up_to(&head.entry, &entry.header().id());
             }
         }
         Ok(!is_forked && !is_over || is_named)
@@ -1624,6 +1628,21 @@ impl History {
     /// on the owner's list, or a statement that `who` holds names it.
     fn counts(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         self.is_named_by(who, entry, |_| true)
+    }
+
+    /// Whether `entry` is `head` or one before it on the same branch.
+    fn is_up_to(&self, head: &EntryId, entry: &EntryId) -> bool {
+        let mut next = Some(*head);
+        while let Some(at) = next {
+            if at == *entry {
+                return true;
+            }
+            next = match self.made.get(&at).map(|made| &made.header().fields().place) {
+                Some(Place::Next(link)) => Some(link.previous()),
+                _ => None,
+            };
+        }
+        false
     }
 
     /// The same, of the statements that `is_meant` says yes to.
@@ -1802,8 +1821,19 @@ impl History {
         let project = self.w.project;
         let mut hidden = Vec::new();
         let mut seen = BTreeSet::new();
+        let left = node.list(project, &Part::All)?.left_out;
         for record in node.journal().records() {
-            seen.insert(record.header().id());
+            // NOTE(ts): a write whose right is lost places nothing, and the node
+            // lists its chain.
+            let is_nothing = matches!(record.delivery(), Delivery::Withheld(_))
+                && left.contains(&record.header().chain())
+                && match self.made.get(&record.header().id()) {
+                    Some(entry) => self.is_lost(who, entry)?,
+                    None => false,
+                };
+            if !is_nothing {
+                seen.insert(record.header().id());
+            }
             if self.strays.contains(&record.header().id()) {
                 continue;
             }
@@ -2285,6 +2315,11 @@ impl History {
             gaps.any(|gap| matches!(gap, Gap::Behind(head) if head.chain == *chain))
         };
         for (id, chain) in given {
+            // NOTE(ts): a founding of another root is taken once something here
+            // waits for it, and asked for then.
+            if self.roots.get(chain).is_some_and(|root| *root != project) {
+                continue;
+            }
             if node.journal().entry(id)?.is_none() && !left.contains(chain) && !is_behind(chain) {
                 return Err(format!(
                     "{to:?} is through with {from:?} and passed over {id} of {chain}: {gaps:?}"
@@ -2307,12 +2342,32 @@ impl History {
             .collect())
     }
 
+    /// The chains that the receipts at `who` name.
+    fn reported_at(&self, who: Who) -> Outcome<BTreeSet<ChainId>> {
+        let mut chains = BTreeSet::new();
+        for record in self.w.mesh.node(who)?.journal().records() {
+            if let Delivery::Full(entry) = record.delivery()
+                && let Some(Content::Receipt(receipt)) = content_of(entry)
+            {
+                chains.extend(receipt.heads().iter().map(|head| head.chain));
+            }
+        }
+        Ok(chains)
+    }
+
     /// Fails when one more walk brings anything. Nothing happened since the last
-    /// one ended `Through`, so that one passed over what this one brings.
-    fn is_through(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
+    /// one ended `Through`, so that one passed over what this one brings. `reported`
+    /// are the chains that a receipt at `to` named when that one began.
+    fn is_through(
+        &mut self,
+        from: Who,
+        to: Who,
+        reported: &BTreeSet<ChainId>,
+        tally: &mut Tally,
+    ) -> Outcome {
         let project = self.w.project;
         let node = self.w.mesh.node(to)?;
-        let had = self.kept_at(to)?;
+        let before = self.kept_at(to)?;
         // NOTE(ts): it leaves out what a signer without a right wrote. When the
         // right comes later in the same walk, the chain is a gap, and the next
         // walk asks for it.
@@ -2321,11 +2376,27 @@ impl History {
             let mut gaps = gaps.iter();
             gaps.any(|gap| matches!(gap, Gap::Behind(head) if head.chain == *chain))
         };
+        // NOTE(ts): nothing names the signer of a chain that it was handed, so it
+        // does not list it. When a receipt names the chain in the last pass, the
+        // chain is a gap, and the next walk lists it.
+        let is_new_here = |chain: &ChainId| {
+            let mut gaps = gaps.iter();
+            !reported.contains(chain)
+                && gaps.any(|gap| matches!(gap, Gap::Withheld { chain: of, .. } if of == chain))
+        };
         self.w.mesh.walk(from, to, project)?;
         tally.through = tally.through.saturating_add(1);
         let has = self.kept_at(to)?;
-        let new = has.iter().filter(|(id, now)| had.get(id) != Some(now));
-        let more: Vec<_> = new.filter(|(_, (chain, _))| !is_behind(chain)).collect();
+        let new = has.iter().filter(|(id, now)| before.get(id) != Some(now));
+        let node = self.w.mesh.node(to)?;
+        let mut more = Vec::new();
+        for (id, (chain, is_whole)) in new.filter(|(_, (chain, _))| !is_behind(chain)) {
+            let stands = node.standing_of(id)?.map(|now| now.verdict);
+            let is_unnamed = matches!(stands, Some(Verdict::Pending(Awaiting::Naming(_))));
+            if !is_unnamed || !is_new_here(chain) {
+                more.push((id, chain, is_whole));
+            }
+        }
         if more.is_empty() {
             return Ok(());
         }
@@ -2370,6 +2441,7 @@ impl History {
             room,
             lies: false,
         };
+        let reported = self.reported_at(to)?;
         let outcome = self.walk_on(&mut walk, &trip, tally);
         if self.reopened(to, outcome, tally)? {
             return Ok(false);
@@ -2387,7 +2459,7 @@ impl History {
             return self.walk_once(from, to, most, room, tally);
         }
         if walk.end() == Some(End::Through) && !walk.is_resumed() && most == WHOLE {
-            self.is_through(from, to, tally)?;
+            self.is_through(from, to, &reported, tally)?;
         }
         if !walk.is_done() {
             tally.cut_walks = tally.cut_walks.saturating_add(1);
@@ -2865,6 +2937,23 @@ impl History {
         Ok(())
     }
 
+    /// Whether `gap` is an entry that `who` was handed without the one before it,
+    /// in a chain that no receipt there names. It holds nothing that has a place
+    /// in the chain, so it does not list it, and a source speaks unasked only of
+    /// a chain with something of the parts that it is asked for.
+    fn is_loose(&self, who: Who, gap: &Gap) -> Outcome<bool> {
+        let Gap::Unjudged(id) = gap else {
+            return Ok(false);
+        };
+        let node = self.w.mesh.node(who)?;
+        let Some(Verdict::Pending(Awaiting::Predecessor { chain, .. })) =
+            node.standing_of(id)?.map(|now| now.verdict)
+        else {
+            return Ok(false);
+        };
+        Ok(!self.reported_at(who)?.contains(&chain))
+    }
+
     /// Compares what `who` holds and answers with the plain reading of its
     /// scope over what the owner's node `whole` holds.
     fn compare(&self, who: Who, whole: Who, fresh: bool, tally: &mut Tally) -> Outcome {
@@ -2893,7 +2982,12 @@ impl History {
         let mut expected = BTreeSet::new();
         for part in wants.iter().filter(|part| granted(part)) {
             let gaps = node.gaps(&project, part)?;
-            if !gaps.is_empty() {
+            let mut is_loose = !gaps.is_empty();
+            for gap in &gaps {
+                is_loose &= self.is_loose(who, gap)?;
+            }
+            tally.loose = tally.loose.saturating_add(u64::from(is_loose));
+            if !gaps.is_empty() && !is_loose {
                 let unjudged: Vec<_> = gaps
                     .iter()
                     .filter_map(|gap| match gap {
@@ -3222,6 +3316,27 @@ fn a_history_in_which_a_walk_passes_over_an_entry_breaks_it_off() -> Outcome {
         let mut tally = Tally::default();
         run(number, &mut tally)?;
         assert!(tally.broken_off > 0 || Way::set() != Way::Both, "{number}");
+    }
+    Ok(())
+}
+
+/// Six of 20,000. In the first two a receipt names an entry on one branch of a
+/// browser's chain, and the other branch counts for nothing. In the third a write
+/// of a sign-in that had ended places an entity. In the fourth a receipt names a
+/// chain in the last pass. In the fifth the founding of a principal comes that
+/// nothing here waits for. In the last a node is handed an entry without the one
+/// before it, and nobody else speaks of its chain.
+#[test]
+fn histories_that_the_checker_misread_agree() -> Outcome {
+    for number in [
+        411_019_824,
+        411_006_279,
+        411_003_448,
+        411_006_654,
+        411_015_764,
+        411_017_924,
+    ] {
+        run(number, &mut Tally::default())?;
     }
     Ok(())
 }

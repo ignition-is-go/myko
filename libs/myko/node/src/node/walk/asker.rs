@@ -692,10 +692,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// that can come to it after it went past, as a sign-in does to what was
     /// written in it.
     fn is_passed_over(&self, walk: &Walk) -> bool {
-        let (starts, names) = walk.names;
-        let before = if starts == self.starts { names } else { 0 };
-        let mut named = self.engine.named_since(walk.root, before);
-        named.any(|chain| !walk.heard.contains(&chain))
+        let (starts, before) = walk.names;
+        let before = if starts == self.starts { before } else { 0 };
+        let mut new = self.engine.named_since(walk.root, before);
+        new.any(|chain| !walk.heard.contains(&chain))
     }
 
     /// The chains that count and of which this node holds an entry without the

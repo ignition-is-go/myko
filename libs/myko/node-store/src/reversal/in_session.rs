@@ -82,9 +82,11 @@ pub struct Blocked {
     pub by: Option<EntryId>,
 }
 
-/// Why an undo did not come to its end. Nothing was written, unless it says
-/// [`UndoRefused::Partly`] or a commit failed. After a failed commit the node is
-/// stopped, and what was stored shows when it opens again.
+/// Why an undo did not come to its end.
+///
+/// Nothing was written, unless it says [`UndoRefused::Partly`] or a commit
+/// failed. After a failed commit the node is stopped, and what was stored shows
+/// when it opens again.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UndoRefused {
     #[error(transparent)]

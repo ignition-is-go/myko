@@ -1087,7 +1087,9 @@ impl Signing {
             let taken = self.w.mesh.deliver(self.from, &entry)?;
             assert_eq!(taken, Verdict::Accepted);
         } else {
-            self.w.mesh.set_now(self.w.mesh.now().0 + 24 * 3_600_000);
+            let day = 24 * 3_600_000;
+            let now = self.w.mesh.now().0.saturating_add(day);
+            self.w.mesh.set_now(now);
             for who in [self.from, self.to] {
                 self.w.mesh.node_mut(who)?.expire()?;
             }
@@ -1165,7 +1167,7 @@ fn a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid() 
         Happens::IsRemoved,
         Happens::Expires,
     ] {
-        let mut seen = [0_u32; 3];
+        let (mut without, mut with, mut open) = (0_u32, 0_u32, 0_u32);
         let mut wrong = Vec::new();
         for browsers in 0..4 {
             for space in [2_500, SPACE] {
@@ -1192,7 +1194,11 @@ fn a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid() 
                         if holds.iter().any(|has| *has != holds[0]) {
                             wrong.push(format!("{name}: holds {holds:?}"));
                         }
-                        seen[usize::from(holds[0])] += 1;
+                        if holds[0] {
+                            with += 1;
+                        } else {
+                            without += 1;
+                        }
                         if let Some(comes) = case.comes.clone()
                             && !case.is_whole(case.to, &comes)?
                         {
@@ -1201,7 +1207,7 @@ fn a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid() 
                             wrong.push(format!("{name}: stands otherwise"));
                         }
                     } else {
-                        seen[2] += 1;
+                        open += 1;
                     }
                     // The next one has all of it.
                     let mut again = 0;
@@ -1220,8 +1226,8 @@ fn a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid() 
                 }
             }
         }
-        println!("{happens:?}: without it, with it, not complete {seen:?}");
-        assert!(seen[1] > 0);
+        println!("{happens:?}: {without} without it, {with} with it, {open} not complete");
+        assert!(with > 0);
         assert_eq!(wrong, Vec::<String>::new());
     }
     Ok(())

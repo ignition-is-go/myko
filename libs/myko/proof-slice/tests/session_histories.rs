@@ -385,7 +385,7 @@ impl History {
         let others = self.lines.iter().filter(|((_, under), _)| *under != at);
         let others: Vec<&Entry> = others.flat_map(|(_, of)| of.iter().flatten()).collect();
         let other = dice.pick(&others)?;
-        Ok(head_of(other)?)
+        head_of(other)
     }
 
     /// Now and then one of `heads`, of chains under `at`, names an entry of
@@ -1245,7 +1245,7 @@ impl History {
         let at = to.unwrap_or(at);
         let mut last = removal.last().to_vec();
         self.cross_a_head(&mut last, at)?;
-        let crossed = Removal::new(removal.removes.clone(), last).ok_or("a removal")?;
+        let crossed = Removal::new(removal.removes, last).ok_or("a removal")?;
         Ok((Statement::Removal(crossed), at))
     }
 
@@ -3032,6 +3032,7 @@ fn refuse_offers(history: &mut History, tally: &mut Tally) -> Outcome<Vec<String
     Ok(failures)
 }
 
+#[allow(clippy::too_many_lines)]
 fn run(seed: u64, size: usize, drawn: Drawn, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
     let mut history = History::new()?;

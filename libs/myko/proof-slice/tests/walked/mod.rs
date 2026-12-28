@@ -200,7 +200,7 @@ fn taken_up(set: &[Durable], plainly: &BTreeMap<EntryId, Plain>) -> BTreeSet<Ent
                 },
                 _ => None,
             },
-            _ => None,
+            Delivery::Withheld(_) => None,
         })
         .collect()
 }
@@ -236,6 +236,7 @@ fn begin(mesh: &mut Mesh, sources: [(Who, Who); 2], walker: Who, roots: &[Root])
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<String>> {
     let [whole, some, walker] = *history.cast.get(..3).ok_or("the owner's nodes")? else {
         return Err("three nodes of the owner".into());
@@ -322,7 +323,7 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             }
             // Nothing names a lender before its offer is accepted.
             None if offers.contains(id) && !taken_up.contains(id) => {
-                tally.count("walked: an offer that nobody took up")
+                tally.count("walked: an offer that nobody took up");
             }
             None if takes_back_an_unseen_offer => {
                 tally.count("walked: the end of an offer that nobody took up");

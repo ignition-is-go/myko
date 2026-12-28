@@ -2386,7 +2386,8 @@ fn an_undo_whose_session_ends_on_the_way_says_what_it_wrote() -> Outcome {
         match done {
             Ok(done) => {
                 assert_eq!(written.len(), rows.len() + 1, "the changes and the finish");
-                assert_eq!(done.changes, written[..rows.len()]);
+                written.pop();
+                assert_eq!(done.changes, written);
                 break;
             }
             Err(UndoRefused::SessionEnded) => assert_eq!(written, []),
