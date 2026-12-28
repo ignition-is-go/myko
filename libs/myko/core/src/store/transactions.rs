@@ -158,7 +158,7 @@ impl Drop for PutOff {
 /// Whoever holds the gate takes the transaction gates and closes partitions,
 /// which waits for the writes they let in. So a write takes the gate before
 /// either, also for a write that it only sets off, see
-/// `MykoServerContext::leads_to_access`.
+/// [`AccessTree::reaches_access`](crate::relationship::AccessTree::reaches_access).
 #[derive(Default)]
 pub struct AccessGate {
     gate: RwLock<()>,

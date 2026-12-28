@@ -1266,8 +1266,8 @@ impl Partition {
         // Its admission held the gate for the rows. What applying them sets
         // off takes the gate, and that is before this partition's transaction
         // gate, as for every write.
-        let leads = self.ctx.leads_to_access(&items, change);
-        let result = self.ctx.registry.access_gate().hold(false, leads, || {
+        let reaches = super::reaches_access(items.iter());
+        let result = self.ctx.registry.access_gate().hold(false, reaches, || {
             self.domain
                 .enter(|| self.ctx.submit_local(items, change, origin, mode))
         });

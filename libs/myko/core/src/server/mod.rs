@@ -105,6 +105,6 @@ pub use proposed_state::{
 };
 pub use transaction_history::{TransactionChange, TransactionHistory, UserTransaction};
 pub(crate) use write_authority::{
-    AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer,
+    AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer, reaches_access,
 };
 pub use write_authority::{WriteAuthority, WriteDenied};
