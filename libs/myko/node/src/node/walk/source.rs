@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     Access, ActsBy, AskCursor, AskDigest, AskHead, AskItem, ChainHead, ChainId, Counts, EntryId,
-    Grant, Holder, NodeId, Part, PublicKey, Reply, Root, Sequence, Signer, Statement, Subject,
-    TypeName,
+    Grant, Holder, NodeId, Part, PublicKey, Reply, Root, Scope, Sequence, Signer, Statement,
+    Subject, TypeName,
 };
 use myko_journal::{Journal, JournalError};
 
@@ -360,6 +360,32 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .collect())
     }
 
+    /// What this node may write under `root` for the root's owner now by
+    /// statements that name the node itself: the scope of each standing write
+    /// grant, and [`Scope::Root`] for an acts-for statement. Empty when none
+    /// does, as for a root that this node's own principal owns. A grant to a
+    /// principal is written with [`Node::write_for`] and is not here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn write_scopes(&self, root: &Root) -> Result<Vec<Scope>, JournalError> {
+        self.running()?;
+        let own = self
+            .engine
+            .speaking(root, &NodeId::of_first_key(&self.key()));
+        Ok(own
+            .into_iter()
+            .filter_map(|id| match self.engine.statement(&id)? {
+                Statement::Grant(grant) if grant.access.allows(Access::Write) => {
+                    Some(grant.scope.clone())
+                }
+                Statement::ActsFor(_) => Some(Scope::Root),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// The statement that lets this node write `subject` of type `ty` under
     /// `root` for the root's owner now, for [`Node::write_under`]. `None`
     /// when none does, as for a root that this node's own principal owns.
@@ -374,11 +400,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         subject: &Subject,
     ) -> Result<Option<EntryId>, JournalError> {
         self.running()?;
-        let key = self.key();
-        let own = self.engine.speaking(root, &NodeId::of_first_key(&key));
-        let through = self.engine.granted_through(root, &key);
-        let mut ids = own.into_iter().chain(through.into_iter().map(|(id, _)| id));
-        Ok(ids.find(|id| match self.engine.statement(id) {
+        let own = self
+            .engine
+            .speaking(root, &NodeId::of_first_key(&self.key()));
+        Ok(own.into_iter().find(|id| match self.engine.statement(id) {
             Some(Statement::Grant(grant)) => {
                 grant.access.allows(Access::Write) && grant.scope.covers(ty, subject)
             }

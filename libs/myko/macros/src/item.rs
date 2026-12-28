@@ -684,7 +684,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<Pr
     let krate = &ctx.krate;
     let kind = args.kind.as_ref().map_or_else(
         || Ok(crate::kind::Stated::default()),
-        |kind| kind.expand(&name, &relationships, args.undoable, krate),
+        |kind| kind.expand(&input_struct, &relationships, args.undoable, krate),
     )?;
     let serde_path = &ctx.serde_path;
     let ingest_registration = args.ingest_buffer_ms.map(|window_ms| quote! {

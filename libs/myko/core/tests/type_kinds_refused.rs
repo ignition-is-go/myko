@@ -32,7 +32,11 @@ mod note {
 myko::submit! {
     TypeKindRegistration {
         entity_type: "KrPage",
-        kind: TypeKind::Shared(SharedAt::Below { parent: "KrNote", field: "noteId" }),
+        kind: TypeKind::Shared(SharedAt::Below {
+            parent: "KrNote",
+            field: "noteId",
+            optional: false,
+        }),
     }
 }
 

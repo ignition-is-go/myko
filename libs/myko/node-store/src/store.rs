@@ -2426,7 +2426,7 @@ impl Persister for NodePersister {
             return true;
         };
         with.map_or(under == Under::Private, |with| home(with) == Some(under))
-            && !Places::is_closed(&counts, under)
+            && !Places::is_closed(&counts, under, row.0)
     }
 
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
@@ -2983,6 +2983,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 let ty = hub.node().thing_type(root)?;
                 things.insert(*thing, ty.is_some());
                 counts.write().thing(*thing, ty, is_ours);
+                if !is_ours {
+                    let scopes = hub.node().write_scopes(root)?;
+                    counts.write().grant(*thing, &scopes);
+                }
             }
         }
         // Before anything reads a row.
@@ -3137,6 +3141,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.net.node().level(&root, &ty.package),
             myko_node::LevelReading::Unrecorded
         ) {
+            if !self.counting.counts.read().writes_under(&root) {
+                return Err(Fault::Refused(format!(
+                    "{ty} would be under a root that another principal owns, and its owner has \
+                     not opened the root for the package {}. Only the owner does that",
+                    ty.package
+                )));
+            }
             // A root that was founded before a journal failed lacks them too.
             let waiting = self.opener.journal.waiting();
             let opened = levels::open_root(
@@ -3275,8 +3286,23 @@ impl<J: Journal + Send + 'static> Worker<J> {
             edit,
             authority: Authority::Relaxed,
         };
-        let (made, written) =
-            self.append(|node| node.write_seen_from(root, draft, origin.clone(), group));
+        // Under a root of another principal the entry rests on the grant that
+        // lets this node write it.
+        let resting = if self.counting.counts.read().writes_under(&root) {
+            None
+        } else {
+            let grant = self.net.node().writes_with(&root, &ty, &draft.subject)?;
+            Some(grant.ok_or_else(|| {
+                format!(
+                    "{ty} {id} is under a root that another principal owns, and no grant lets \
+                     this node write it there now"
+                )
+            })?)
+        };
+        let (made, written) = self.append(|node| match resting {
+            None => node.write_seen_from(root, draft, origin.clone(), group),
+            Some(grant) => node.write_seen_under(root, grant, draft, origin.clone(), group),
+        });
         // A failure is the journal's, and what was not counted is counted once
         // that is open again.
         let counted = self.take_in();
@@ -4172,6 +4198,19 @@ impl Counting {
         Ok(())
     }
 
+    /// Notes what the statements let this store write now under each thing
+    /// that another principal owns.
+    fn regrant<J: Journal>(&self, node: &StoreNode<J>) -> Result<(), JournalError> {
+        for thing in self.things.keys() {
+            let root = Root::Thing(*thing);
+            if node.owner_of(&root)? != Some(self.owner) {
+                let scopes = node.write_scopes(&root)?;
+                self.counts.write().grant(*thing, &scopes);
+            }
+        }
+        Ok(())
+    }
+
     /// Takes in every entry that the node took since the last call, and has it
     /// leave out what does not count. When the journal fails, the next call
     /// goes on from there.
@@ -4212,6 +4251,9 @@ impl Counting {
         }
         changed |= turned.iter().any(|(entry, _)| !taken.contains(entry));
         node.leave_out(turned)?;
+        if self.stated {
+            self.regrant(node)?;
+        }
         Ok(changed)
     }
 }

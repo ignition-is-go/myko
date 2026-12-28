@@ -252,12 +252,42 @@ fn give(to: &Place, root: &str, write: bool, item_type: Option<&str>) -> Value {
     })
 }
 
+fn take(from: &Place, root: &str, item_type: Option<&str>) -> Value {
+    json!({
+        "do": "remove",
+        "rootType": "ConnectProject",
+        "rootId": root,
+        "to": from.key,
+        "itemType": item_type,
+    })
+}
+
+/// Whether the server says that the node of `other` is connected.
+fn is_connected(server: &mut Server, other: &Place) -> bool {
+    let health = server.health();
+    let peers = health.get("peers").and_then(Value::as_array).cloned();
+    let mut peers = peers.unwrap_or_default().into_iter();
+    peers.any(|peer| {
+        peer.get("key") == Some(&json!(other.key)) && peer.get("connected") == Some(&json!(true))
+    })
+}
+
+/// Every row of the types that both programs know, as the server shows them.
+fn all_rows(server: &mut Server) -> Vec<Vec<Value>> {
+    let types = ["ConnectProject", "ConnectNote", "ConnectFile"];
+    types.iter().map(|ty| server.rows(ty)).collect()
+}
+
 fn project(id: &str, name: &str) -> Value {
     json!({ "id": id, "name": name })
 }
 
 fn note(id: &str, project: &str, text: &str) -> Value {
     json!({ "id": id, "projectId": project, "text": text })
+}
+
+fn file(id: &str, project: Option<&str>, name: &str) -> Value {
+    json!({ "id": id, "projectId": project, "name": name })
 }
 
 /// Both places of one run, and its folder.
@@ -284,6 +314,415 @@ impl Run {
             drop(std::fs::remove_dir_all(&self.folder));
         }
     }
+}
+
+/// Waits until both servers show the same row, and gives it.
+fn same_row(first: &mut Server, second: &mut Server, ty: &str, id: &str) -> Value {
+    let mut shown = None;
+    first.until(&format!("both show the same {ty} {id}"), |first| {
+        shown = first.row(ty, id);
+        shown.is_some() && shown == second.row(ty, id)
+    });
+    shown.unwrap_or_default()
+}
+
+/// What a server answers to a write that it refuses.
+fn refusal(server: &mut Server, ty: &str, row: &Value) -> String {
+    let answer = server.try_ask(&json!({ "do": "set", "type": ty, "row": row }));
+    let error = answer.get("error").and_then(Value::as_str);
+    error.map_or_else(
+        || panic!("{ty} {row} was written: {answer}"),
+        ToOwned::to_owned,
+    )
+}
+
+#[test]
+fn a_write_grant_sends_the_holders_changes_back() {
+    let run = Run::new("write");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+
+    // On a whole root.
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectNote", &note("n1", "p1", "written at the first"));
+    first.ask(&give(&run.second, "p1", false, None));
+    second.until("the second shows the note", |second| {
+        second.row("ConnectNote", "n1").is_some()
+    });
+    // Reading is not writing.
+    let why = refusal(&mut second, "ConnectNote", &note("n1", "p1", "not allowed"));
+    assert!(why.contains("another principal owns"), "{why}");
+    assert_eq!(
+        second.row("ConnectNote", "n1"),
+        first.row("ConnectNote", "n1")
+    );
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second may write the note", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n1", "p1", "changed at the second") });
+        second.try_ask(&ask).get("error").is_none()
+    });
+    let shown = same_row(&mut first, &mut second, "ConnectNote", "n1");
+    assert_eq!(shown, note("n1", "p1", "changed at the second"));
+    // A row that the holder makes, the root row itself, and a removal.
+    second.set("ConnectNote", &note("n2", "p1", "made at the second"));
+    second.set("ConnectProject", &project("p1", "renamed at the second"));
+    assert_eq!(
+        same_row(&mut first, &mut second, "ConnectNote", "n2"),
+        note("n2", "p1", "made at the second")
+    );
+    assert_eq!(
+        same_row(&mut first, &mut second, "ConnectProject", "p1"),
+        project("p1", "renamed at the second")
+    );
+    second.del("ConnectNote", "n2");
+    first.until("the first shows the removal", |first| {
+        first.row("ConnectNote", "n2").is_none()
+    });
+    // Both change one row at once, and end on the same one.
+    first.set("ConnectNote", &note("n1", "p1", "at once, the first"));
+    second.set("ConnectNote", &note("n1", "p1", "at once, the second"));
+    first.set("ConnectNote", &note("n3", "p1", "after it"));
+    second.until("the second shows what came after", |second| {
+        second.row("ConnectNote", "n3").is_some()
+    });
+    second.set("ConnectNote", &note("n4", "p1", "and after that"));
+    first.until("the first shows what came after", |first| {
+        first.row("ConnectNote", "n4").is_some()
+    });
+    let shown = same_row(&mut first, &mut second, "ConnectNote", "n1");
+    let text = shown
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(text.starts_with("at once, the "), "{shown}");
+
+    // On one type of a root.
+    first.set("ConnectProject", &project("p2", "of the first"));
+    first.set("ConnectNote", &note("m1", "p2", "written at the first"));
+    first.ask(&give(&run.second, "p2", false, None));
+    first.ask(&give(&run.second, "p2", true, Some("ConnectNote")));
+    second.until("the second may write a note of the project", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("m1", "p2", "changed at the second") });
+        second.row("ConnectNote", "m1").is_some() && second.try_ask(&ask).get("error").is_none()
+    });
+    assert_eq!(
+        same_row(&mut first, &mut second, "ConnectNote", "m1"),
+        note("m1", "p2", "changed at the second")
+    );
+    let renamed = project("p2", "renamed at the second");
+    let why = refusal(&mut second, "ConnectProject", &renamed);
+    assert!(why.contains("another principal owns"), "{why}");
+    assert_eq!(
+        first.row("ConnectProject", "p2"),
+        Some(project("p2", "of the first"))
+    );
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+#[test]
+fn a_row_below_an_optional_field_is_shared_only_with_a_parent() {
+    let run = Run::new("below");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+
+    // The first owns the projects. The second may read one, and write the
+    // files of it and nothing else.
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectProject", &project("p2", "another of the first"));
+    first.ask(&give(&run.second, "p1", false, None));
+    first.ask(&give(&run.second, "p1", true, Some("ConnectFile")));
+    first.ask(&give(&run.second, "p2", false, None));
+    first.ask(&give(&run.second, "p2", true, Some("ConnectFile")));
+    second.until("the second shows the projects", |second| {
+        second.row("ConnectProject", "p1").is_some() && second.row("ConnectProject", "p2").is_some()
+    });
+
+    // A file with no project stays where it was made.
+    second.set("ConnectFile", &file("f0", None, "of nobody"));
+    // A file of the project, made by the side that does not own the project.
+    second.until("the second may write a file of the project", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectFile", "row": file("f1", Some("p1"), "of the project") });
+        second.try_ask(&ask).get("error").is_none()
+    });
+    assert_eq!(
+        same_row(&mut first, &mut second, "ConnectFile", "f1"),
+        file("f1", Some("p1"), "of the project")
+    );
+    first.set(
+        "ConnectFile",
+        &file("f1", Some("p1"), "renamed by the owner"),
+    );
+    assert_eq!(
+        same_row(&mut first, &mut second, "ConnectFile", "f1"),
+        file("f1", Some("p1"), "renamed by the owner")
+    );
+    assert_eq!(first.row("ConnectFile", "f0"), None);
+    assert_eq!(
+        second.row("ConnectFile", "f0"),
+        Some(file("f0", None, "of nobody"))
+    );
+
+    // A file does not change its root in silence: a first project, another
+    // project and no project any more are each refused, and say why.
+    for moved in [
+        file("f0", Some("p1"), "of nobody"),
+        file("f1", Some("p2"), "renamed by the owner"),
+        file("f1", None, "renamed by the owner"),
+    ] {
+        let why = refusal(&mut second, "ConnectFile", &moved);
+        assert!(why.contains("keeps its root"), "{moved}: {why}");
+    }
+    assert_eq!(
+        second.row("ConnectFile", "f0"),
+        Some(file("f0", None, "of nobody"))
+    );
+    assert_eq!(
+        second.row("ConnectFile", "f1"),
+        Some(file("f1", Some("p1"), "renamed by the owner"))
+    );
+
+    // The removal of the project removes no file.
+    first.del("ConnectProject", "p1");
+    second.until("the second shows the removal of the project", |second| {
+        second.row("ConnectProject", "p1").is_none()
+    });
+    first.set("ConnectProject", &project("p3", "a later one"));
+    first.ask(&give(&run.second, "p3", false, None));
+    second.until("the second shows what came later", |second| {
+        second.row("ConnectProject", "p3").is_some()
+    });
+    for server in [&mut first, &mut second] {
+        assert_eq!(
+            server.row("ConnectFile", "f1"),
+            Some(file("f1", Some("p1"), "renamed by the owner"))
+        );
+    }
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+#[test]
+fn a_removed_grant_stops_the_copying_and_hides_the_rows() {
+    let run = Run::new("removed");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    let of_p1 = [
+        ("ConnectProject", "p1"),
+        ("ConnectNote", "n1"),
+        ("ConnectFile", "f1"),
+    ];
+
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectNote", &note("n1", "p1", "written at the first"));
+    first.set(
+        "ConnectFile",
+        &file("f1", Some("p1"), "a file of the project"),
+    );
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until(
+        "the second shows the project and what is below it",
+        |second| of_p1.iter().all(|(ty, id)| second.row(ty, id).is_some()),
+    );
+    second.until("the second may write", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
+        second.try_ask(&ask).get("error").is_none()
+    });
+    first.until("the first shows what the second made", |first| {
+        first.row("ConnectNote", "n2").is_some()
+    });
+
+    // The access goes while both run. The holder shows none of the rows, the
+    // file below the project included, and writes none.
+    first.ask(&take(&run.second, "p1", None));
+    second.until("the second shows nothing of the project", |second| {
+        of_p1.iter().all(|(ty, id)| second.row(ty, id).is_none())
+            && second.row("ConnectNote", "n2").is_none()
+    });
+    let why = refusal(&mut second, "ConnectNote", &note("n3", "p1", "too late"));
+    assert!(
+        why.contains("another principal owns") || why.contains("no such row"),
+        "{why}"
+    );
+
+    // What comes later is not copied. A later root, which the second may
+    // read, shows that it had the time to.
+    first.set(
+        "ConnectNote",
+        &note("n1", "p1", "changed after the removal"),
+    );
+    first.set("ConnectNote", &note("n4", "p1", "made after the removal"));
+    first.set(
+        "ConnectFile",
+        &file("f2", Some("p1"), "a file after the removal"),
+    );
+    first.set("ConnectProject", &project("p2", "a later one"));
+    first.set("ConnectNote", &note("m1", "p2", "of the later one"));
+    first.ask(&give(&run.second, "p2", false, None));
+    second.until("the second shows the later project", |second| {
+        second.row("ConnectNote", "m1").is_some()
+    });
+    assert_eq!(
+        second.rows("ConnectProject"),
+        vec![project("p2", "a later one")]
+    );
+    assert_eq!(
+        second.rows("ConnectNote"),
+        vec![note("m1", "p2", "of the later one")]
+    );
+    assert_eq!(second.rows("ConnectFile"), Vec::<Value>::new());
+    // What the holder wrote while it could stays with the owner.
+    assert_eq!(
+        first.row("ConnectNote", "n2"),
+        Some(note("n2", "p1", "made at the second"))
+    );
+
+    // Access that is given again brings the rows back as they are now.
+    first.ask(&give(&run.second, "p1", false, None));
+    second.until("the second shows the project again", |second| {
+        second.row("ConnectNote", "n1") == Some(note("n1", "p1", "changed after the removal"))
+            && second.row("ConnectNote", "n4").is_some()
+            && second.row("ConnectFile", "f2").is_some()
+    });
+    assert_eq!(all_rows(&mut second), all_rows(&mut first));
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+#[test]
+fn both_catch_up_after_a_kill_and_a_restart() {
+    let run = Run::new("restart");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+
+    // The first owns `p1` and lets the second write it. The second owns `p2`
+    // and lets the first read it.
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectNote", &note("n1", "p1", "written at the first"));
+    first.ask(&give(&run.second, "p1", true, None));
+    second.set("ConnectProject", &project("p2", "of the second"));
+    second.set("ConnectNote", &note("m1", "p2", "written at the second"));
+    second.ask(&give(&run.first, "p2", false, None));
+    second.until("the second may write under the first's project", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
+        second.row("ConnectNote", "n1").is_some() && second.try_ask(&ask).get("error").is_none()
+    });
+    first.until("the first shows all of it", |first| {
+        first.row("ConnectNote", "m1").is_some() && first.row("ConnectNote", "n2").is_some()
+    });
+
+    // The second is killed. The first goes on writing.
+    second.kill();
+    first.set(
+        "ConnectNote",
+        &note("n1", "p1", "changed while the second was down"),
+    );
+    first.set(
+        "ConnectNote",
+        &note("n3", "p1", "made while the second was down"),
+    );
+    first.del("ConnectNote", "n2");
+    first.set(
+        "ConnectFile",
+        &file("f1", Some("p1"), "made while the second was down"),
+    );
+    let mut second = run.second.start(&[&run.first]);
+    // What it held is there at once, its own rows and those of the first.
+    assert_eq!(
+        second.row("ConnectNote", "m1"),
+        Some(note("m1", "p2", "written at the second"))
+    );
+    assert_eq!(
+        second.row("ConnectProject", "p1"),
+        Some(project("p1", "of the first"))
+    );
+    second.until("the second caught up", |second| {
+        second.row("ConnectNote", "n3").is_some()
+            && second.row("ConnectNote", "n2").is_none()
+            && second.row("ConnectFile", "f1").is_some()
+            && second.row("ConnectNote", "n1")
+                == Some(note("n1", "p1", "changed while the second was down"))
+    });
+    first.until("the first says that the second is back", |first| {
+        is_connected(first, &run.second)
+    });
+
+    // The first is killed. The second goes on writing, under its own root and
+    // under the one of the first.
+    first.kill();
+    second.set(
+        "ConnectNote",
+        &note("m2", "p2", "made while the first was down"),
+    );
+    second.set(
+        "ConnectNote",
+        &note("m1", "p2", "changed while the first was down"),
+    );
+    second.set(
+        "ConnectNote",
+        &note("n4", "p1", "made under the first's root"),
+    );
+    second.set(
+        "ConnectNote",
+        &note("n3", "p1", "changed under the first's root"),
+    );
+    second.del("ConnectFile", "f1");
+    let mut first = run.first.start(&[&run.second]);
+    assert_eq!(
+        first.row("ConnectNote", "n1"),
+        Some(note("n1", "p1", "changed while the second was down"))
+    );
+    assert_eq!(
+        first.row("ConnectProject", "p2"),
+        Some(project("p2", "of the second"))
+    );
+    first.until("the first caught up", |first| {
+        first.row("ConnectNote", "m2").is_some()
+            && first.row("ConnectNote", "n4").is_some()
+            && first.row("ConnectFile", "f1").is_none()
+            && first.row("ConnectNote", "m1")
+                == Some(note("m1", "p2", "changed while the first was down"))
+            && first.row("ConnectNote", "n3")
+                == Some(note("n3", "p1", "changed under the first's root"))
+    });
+    second.until("the second says that the first is back", |second| {
+        is_connected(second, &run.first)
+    });
+
+    // Nothing that was answered is missing, and both show the same.
+    let expected = vec![
+        vec![
+            project("p1", "of the first"),
+            project("p2", "of the second"),
+        ],
+        vec![
+            note("m1", "p2", "changed while the first was down"),
+            note("m2", "p2", "made while the first was down"),
+            note("n1", "p1", "changed while the second was down"),
+            note("n3", "p1", "changed under the first's root"),
+            note("n4", "p1", "made under the first's root"),
+        ],
+        vec![],
+    ];
+    assert_eq!(all_rows(&mut first), expected);
+    assert_eq!(all_rows(&mut second), expected);
+
+    // Both are killed, and each starts alone with what it held.
+    first.kill();
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    assert_eq!(all_rows(&mut second), expected);
+    second.kill();
+    let mut first = run.first.start(&[&run.second]);
+    assert_eq!(all_rows(&mut first), expected);
+    first.kill();
+    run.end();
 }
 
 #[test]
@@ -334,17 +773,8 @@ fn rows_cross_both_ways_while_both_run() {
     assert_eq!(first.rows("ConnectSecret").len(), 1);
 
     // Each says that the other is connected.
-    let health = first.health();
-    let peers = health.get("peers").and_then(Value::as_array).cloned();
-    let peers = peers.unwrap_or_default();
-    let other = peers
-        .iter()
-        .find(|peer| peer.get("key") == Some(&json!(run.second.key)));
-    assert_eq!(
-        other.and_then(|peer| peer.get("connected")),
-        Some(&json!(true)),
-        "{health}"
-    );
+    assert!(is_connected(&mut first, &run.second), "{}", first.health());
+    assert!(is_connected(&mut second, &run.first), "{}", second.health());
 
     first.kill();
     second.kill();

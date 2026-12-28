@@ -2749,6 +2749,32 @@ impl MykoServerContext {
         }
     }
 
+    /// Whether `writer` may write the stored row `row`, as the write gate
+    /// answers for a write that leaves the row as it is. A command that
+    /// changes something that hangs on a row and is no row itself asks this.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the write gate.
+    pub fn may_write_row(
+        &self,
+        writer: &super::WriteAuthority,
+        row: &Arc<dyn AnyItem>,
+    ) -> Result<(), super::WriteDenied> {
+        super::authorize_rows(
+            Some(writer),
+            None,
+            &super::ProposedState {
+                server: Some(self),
+                request: None,
+                host_id: self.host_id,
+                registry: &self.registry,
+                upserts: std::slice::from_ref(row),
+                deletes: &[],
+            },
+        )
+    }
+
     fn validate_plan(
         &self,
         upserts: &[Arc<dyn AnyItem>],

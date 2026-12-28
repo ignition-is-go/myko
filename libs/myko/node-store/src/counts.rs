@@ -49,7 +49,7 @@ use std::{
 
 use myko::item::{SharedAt, TypeKind, item_origin, root_type, type_kind};
 use myko_entry::{
-    CONTROL, Content, Delivery, Edit, EntryId, Opened, Root, Subject, ThingId, TypeName,
+    CONTROL, Content, Delivery, Edit, EntryId, Opened, Root, Scope, Subject, ThingId, TypeName,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::HeldChange;
@@ -140,8 +140,16 @@ struct SharedType {
 struct Thing {
     /// The name that the type of the founding has now.
     ty: Option<Arc<str>>,
-    /// Whether this store writes under it.
+    /// Whether the owner of this store owns it.
     is_ours: bool,
+}
+
+/// What statements let this store write under a root that another principal
+/// owns.
+enum Granted {
+    All,
+    /// The types, by the names that they have now.
+    Types(HashSet<Arc<str>>),
 }
 
 /// An entry that passes every line that does not look at another row.
@@ -214,6 +222,7 @@ pub struct Counts {
     roots: Vec<Root>,
     root_at: HashMap<Root, u32>,
     things: HashMap<ThingId, Thing>,
+    granted: HashMap<ThingId, Granted>,
     /// Each type that an entry names, by its package and its name.
     types: HashMap<(Arc<str>, Arc<str>), u32>,
     named: Vec<Option<Known>>,
@@ -241,7 +250,7 @@ fn known(ty: &TypeName) -> Option<Known> {
             root,
             below: match at {
                 SharedAt::Root => None,
-                SharedAt::Below { parent, field } => Some((parent, field)),
+                SharedAt::Below { parent, field, .. } => Some((parent, field)),
             },
         }),
         TypeKind::Local | TypeKind::Transient => None,
@@ -263,6 +272,7 @@ impl Counts {
             roots: vec![private],
             root_at: HashMap::from([(private, PRIVATE)]),
             things: HashMap::new(),
+            granted: HashMap::new(),
             types: HashMap::new(),
             named: Vec::new(),
             rows: HashMap::new(),
@@ -311,12 +321,42 @@ impl Counts {
         self.things.insert(id, Thing { ty, is_ours });
     }
 
-    /// Whether this store writes under the root.
+    /// Whether the owner of this store owns the root.
     pub fn writes_under(&self, root: &Root) -> bool {
         match root {
             Root::Principal(_) => *root == self.private,
             Root::Thing(id) => self.things.get(id).is_some_and(|thing| thing.is_ours),
         }
+    }
+
+    /// Notes what the statements under a thing of another principal let this
+    /// store write there now. A grant on one subject is not counted.
+    pub fn grant(&mut self, thing: ThingId, scopes: &[Scope]) {
+        if scopes.is_empty() {
+            self.granted.remove(&thing);
+            return;
+        }
+        let granted = if scopes.contains(&Scope::Root) {
+            Granted::All
+        } else {
+            let types = scopes.iter().filter_map(|scope| match scope {
+                Scope::Type(ty) => self.known(ty).map(|known| known.now),
+                _ => None,
+            });
+            Granted::Types(types.collect())
+        };
+        self.granted.insert(thing, granted);
+    }
+
+    /// Whether this store writes rows of the type `ty` under the root: its
+    /// owner owns the root, or a grant that stands lets it write the type.
+    pub fn writes(&self, root: &Root, ty: &str) -> bool {
+        let is_granted = |thing: &ThingId| match self.granted.get(thing) {
+            Some(Granted::All) => true,
+            Some(Granted::Types(types)) => types.contains(ty),
+            None => false,
+        };
+        self.writes_under(root) || matches!(root, Root::Thing(thing) if is_granted(thing))
     }
 
     /// Whether the entry at `position` is a change of a row here.

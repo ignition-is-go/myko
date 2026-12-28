@@ -3,9 +3,9 @@
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
-use syn::{Error, Path, Result, Token, parenthesized, parse::ParseStream};
+use syn::{Error, ItemStruct, Path, Result, Token, parenthesized, parse::ParseStream};
 
-use crate::relationship::RelationshipInfo;
+use crate::relationship::{RelationshipInfo, to_camel_case};
 
 pub enum Kind {
     SharedRoot,
@@ -64,11 +64,12 @@ impl Kind {
 
     pub fn expand(
         &self,
-        name: &Ident,
+        item: &ItemStruct,
         relations: &RelationshipInfo,
         undoable: bool,
         krate: &Path,
     ) -> Result<Stated> {
+        let name = &item.ident;
         let name_str = name.to_string();
         let removals = self.removals(name, relations, krate);
         let (kind, shared_root) = match self {
@@ -92,20 +93,26 @@ impl Kind {
                 quote!(const SHARED_ROOT: Option<&'static str> = Some(#name_str);),
             ),
             Self::SharedBelow(field) => {
-                let (parent, field_json) = parent_of(name, field, relations)?;
-                let parent_ident = format_ident!("{parent}");
+                let Above {
+                    ty,
+                    name: parent,
+                    said,
+                    field_json,
+                    optional,
+                } = parent_of(item, field, relations, krate)?;
                 let refusal = format!(
-                    "`{name}` is shared below `{parent}`, and `{parent}` is not shared. Declare \
-                     `{parent}` as `shared(..)`, or `{name}` as `local`"
+                    "`{name}` is shared below `{said}`, and `{said}` is not shared. Declare \
+                     `{said}` as `shared(..)`, or `{name}` as `local`"
                 );
                 (
                     quote!(Shared(#krate::item::SharedAt::Below {
                         parent: #parent,
                         field: #field_json,
+                        optional: #optional,
                     })),
                     quote! {
                         const SHARED_ROOT: Option<&'static str> =
-                            match <#parent_ident as #krate::item::Eventable>::SHARED_ROOT {
+                            match <#ty as #krate::item::Eventable>::SHARED_ROOT {
                                 Some(root) => Some(root),
                                 None => panic!(#refusal),
                             };
@@ -261,12 +268,34 @@ fn under_one_root(name: &Ident, ty: &Ident, refusal: &str, krate: &Path) -> Toke
     }
 }
 
+/// The row above a shared row, as `below = field` names it.
+struct Above {
+    /// The type of the parent, as the item can name it.
+    ty: TokenStream,
+    /// Its name, as an expression of a `&'static str`.
+    name: TokenStream,
+    /// Its name for a refusal.
+    said: String,
+    /// The field's name in JSON.
+    field_json: String,
+    /// Whether a row can have no parent. It is under no root that is shared
+    /// then, and stays with the node that wrote it.
+    optional: bool,
+}
+
 /// The type that `field` names, and the field's name in JSON.
-fn parent_of<'a>(
-    name: &Ident,
+///
+/// A field with `#[belongs_to(..)]` or `#[ensure_for(..)]` names its parent
+/// there, and has to be required: the parent's removal removes the row. A
+/// field with no relation names it by its type, the id type of the parent,
+/// and can be an `Option`: nothing removes the row with its parent.
+fn parent_of(
+    item: &ItemStruct,
     field: &Ident,
-    relations: &'a RelationshipInfo,
-) -> Result<(&'a str, &'a str)> {
+    relations: &RelationshipInfo,
+    krate: &Path,
+) -> Result<Above> {
+    let name = &item.ident;
     let refuse = |why: String| Error::new(field.span(), why);
     let mut parents = relations
         .belongs_to
@@ -280,10 +309,7 @@ fn parent_of<'a>(
         )
         .filter(|(at, ..)| field == at.as_str());
     let Some((_, parent, field_json)) = parents.next() else {
-        return Err(refuse(format!(
-            "`{field}` is no relation. Name a field with `#[belongs_to(..)]` or \
-             `#[ensure_for(..)]`"
-        )));
+        return plain_parent_of(item, field, krate);
     };
     if let Some((_, other, _)) = parents.find(|(_, other, _)| *other != parent) {
         return Err(refuse(format!(
@@ -305,7 +331,74 @@ fn parent_of<'a>(
              required, or name another relation"
         )));
     }
-    Ok((parent, field_json))
+    let ty = format_ident!("{parent}");
+    Ok(Above {
+        ty: quote!(#ty),
+        name: quote!(#parent),
+        said: parent.clone(),
+        field_json: field_json.clone(),
+        optional: false,
+    })
+}
+
+/// The parent that a field with no relation names by its type: `ParentId`,
+/// or `Option<ParentId>`.
+fn plain_parent_of(item: &ItemStruct, field: &Ident, krate: &Path) -> Result<Above> {
+    let name = &item.ident;
+    let refuse = || {
+        Error::new(
+            field.span(),
+            format!(
+                "`{field}` is no relation and no id of a row. Name a field with \
+                 `#[belongs_to(..)]` or `#[ensure_for(..)]`, or one whose type is the id type of \
+                 the parent, as `ParentId` or `Option<ParentId>`"
+            ),
+        )
+    };
+    let found = item
+        .fields
+        .iter()
+        .find(|it| it.ident.as_ref() == Some(field));
+    let mut ty = &found.ok_or_else(refuse)?.ty;
+    let mut optional = false;
+    if let syn::Type::Path(path) = ty
+        && let Some(last) = path.path.segments.last()
+        && last.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(inner) = &last.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = inner.args.first()
+    {
+        ty = inner;
+        optional = true;
+    }
+    let syn::Type::Path(path) = ty else {
+        return Err(refuse());
+    };
+    let id = path
+        .path
+        .segments
+        .last()
+        .ok_or_else(refuse)?
+        .ident
+        .to_string();
+    let said = id.strip_suffix("Id").filter(|said| !said.is_empty());
+    let said = said.ok_or_else(refuse)?.to_owned();
+    if *name == said {
+        return Err(Error::new(
+            field.span(),
+            format!(
+                "a `{name}` below a `{name}` never reaches a root. Name the field that leads to \
+                 one"
+            ),
+        ));
+    }
+    let above = quote!(<#ty as #krate::hyphae::IdType>::Parent);
+    Ok(Above {
+        name: quote!(<#above as #krate::item::Eventable>::ENTITY_NAME_STATIC),
+        ty: above,
+        said,
+        field_json: to_camel_case(&field.to_string()),
+        optional,
+    })
 }
 
 /// Refuses an edge with a unique pair of ends whose type is shared. Two nodes
@@ -402,6 +495,26 @@ mod tests {
                 "{text}: {said}"
             );
         }
+    }
+
+    #[test]
+    fn a_field_with_no_relation_names_its_parent_by_its_type() {
+        let file: syn::ItemStruct = parse_quote! {
+            pub struct File {
+                pub plan_id: Option<plans::PlanId>,
+                pub owner_id: PlanId,
+                pub file_id: Option<FileId>,
+            }
+        };
+        let said = expanded(quote!(shared(below = plan_id)), file.clone());
+        assert!(!said.contains("compile_error"), "{said}");
+        assert!(said.contains("optional : true"), "{said}");
+        assert!(said.contains("\"planId\""), "{said}");
+        assert!(said.contains("IdType > :: Parent"), "{said}");
+        let said = expanded(quote!(shared(below = owner_id)), file.clone());
+        assert!(said.contains("optional : false"), "{said}");
+        let said = expanded(quote!(shared(below = file_id)), file);
+        assert!(said.contains("never reaches a root"), "{said}");
     }
 
     #[test]

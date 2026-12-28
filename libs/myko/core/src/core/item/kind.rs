@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | `shared(root)` | Under a root that is the row itself. | To nodes that copy that root. |
 //! | `shared(below = field)` | Under the root of the row that `field` names. | With that root. |
+//! | `shared(below = field)`, the field empty | Under the private root of the node. | Never. |
 //! | `local` | Under the private root of the node. | Never. |
 //! | `transient` | Nowhere. No store gets it. | Never by a store. |
 //!
@@ -40,6 +41,42 @@
 //! assert_eq!(myko::item::root_type("Step"), Some("Plan"));
 //! # }
 //! ```
+//!
+//! # A parent that does not take the row along
+//!
+//! The field of `below` can be a relation, as above. Then the row is removed
+//! with its parent, and the field is required. It can also be a plain field
+//! whose type is the id type of the parent. Nothing removes the row with its
+//! parent then, and the field can be an `Option`. A row whose field is empty
+//! has no root that is shared: it stays with the node that wrote it.
+//!
+//! ```
+//! # pub use myko::*;
+//! mod plan {
+//!     use myko::prelude::*;
+//!
+//!     #[myko_item(shared(root))]
+//!     pub struct Plan {
+//!         pub name: String,
+//!     }
+//! }
+//! mod file {
+//!     use super::plan::PlanId;
+//!     use myko::prelude::*;
+//!
+//!     #[myko_item(shared(below = plan_id))]
+//!     pub struct File {
+//!         pub plan_id: Option<PlanId>,
+//!     }
+//! }
+//! # fn main() {
+//! assert_eq!(myko::item::root_type("File"), Some("Plan"));
+//! # }
+//! ```
+//!
+//! A row keeps the root that its first write gave it. A write that names
+//! another parent under another root, a first parent, or none any more, is
+//! refused.
 //!
 //! # What the compiler refuses
 //!
@@ -292,11 +329,16 @@ pub enum TypeKind {
 pub enum SharedAt {
     /// The row is a root.
     Root,
-    /// The row that a relation names is under it, or is it.
+    /// The row that a field names is under it, or is it.
     Below {
         parent: &'static str,
         /// The field that names the parent, as in JSON.
         field: &'static str,
+        /// Whether a row can have no parent. Such a row is under no root that
+        /// is shared: it stays under the private root of the node that wrote
+        /// it. Only a field with no relation can be empty, so nothing removes
+        /// the row with its parent.
+        optional: bool,
     },
 }
 
@@ -756,6 +798,7 @@ mod tests {
         TypeKind::Shared(SharedAt::Below {
             parent,
             field: "parentId",
+            optional: false,
         })
     }
 

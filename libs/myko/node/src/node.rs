@@ -741,6 +741,29 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.write_from(root, draft, origin, group)
     }
 
+    /// As [`Node::write_seen_from`], resting on `statement` as
+    /// [`Node::write_under`] does: a node that holds a write grant under a
+    /// root of another principal writes its part of a command with this.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write_under`].
+    pub fn write_seen_under(
+        &mut self,
+        root: Root,
+        statement: EntryId,
+        draft: Draft,
+        origin: Option<Origin>,
+        group: Option<Group>,
+    ) -> Result<Entry, WriteError> {
+        self.running()?;
+        let draft = self.naming_seen(root, draft);
+        self.at_level(&root, &draft.ty)?;
+        let acting = self.under(&root, statement)?;
+        let group = group.unwrap_or_else(|| self.group());
+        self.change(root, acting, draft, group, origin)
+    }
+
     fn naming_seen(&self, root: Root, mut draft: Draft) -> Draft {
         let Draft {
             ty, subject, edit, ..

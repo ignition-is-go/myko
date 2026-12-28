@@ -48,6 +48,20 @@ mod note {
     }
 }
 
+mod file {
+    use myko::prelude::*;
+
+    use super::project::ConnectProjectId;
+
+    /// A row that can sit below a project and is not removed with it. One
+    /// that names no project stays at the server that made it.
+    #[myko_item(shared(below = project_id))]
+    pub struct ConnectFile {
+        pub project_id: Option<ConnectProjectId>,
+        pub name: String,
+    }
+}
+
 mod secret {
     use myko::prelude::*;
 
@@ -58,6 +72,7 @@ mod secret {
     }
 }
 
+pub use file::*;
 pub use note::*;
 pub use project::*;
 pub use secret::*;

@@ -10,12 +10,14 @@
 //! | a local type, or one that says nothing | under the private root |
 //! | a new row of a root type | under a new root, which the store founds for it |
 //! | a row below a parent | under the root of the parent |
+//! | a new row whose field for the parent can be empty, and is | under the private root |
+//! | a row that has a root, whose field for the parent is empty now | nowhere: it is refused |
 //! | a row that has a root | under that root |
 //! | a row below a parent that the store does not have | nowhere: it is refused |
 //! | a new row below a parent that was removed | nowhere: it is refused |
 //! | a row that has a root, to a parent under another root | nowhere: it is refused |
 //! | a row that goes with one under another root | nowhere: it is refused |
-//! | a row under a root that another principal owns | nowhere: it is refused |
+//! | a row under a root that another principal owns | under that root when a grant lets this node write the type there, and else nowhere: it is refused |
 //!
 //! A row keeps its root for good, also when it is removed. A write is refused
 //! before it has a place in the queue, so one that was taken is not refused
@@ -171,9 +173,10 @@ impl Places {
         )
     }
 
-    /// Whether another principal owns the root.
-    pub fn is_closed(counts: &Counts, under: Under) -> bool {
-        matches!(under, Under::Thing(thing) if !counts.writes_under(&Root::Thing(thing)))
+    /// Whether another principal owns the root, and no grant lets this store
+    /// write rows of the type `ty` under it.
+    pub fn is_closed(counts: &Counts, under: Under, ty: &str) -> bool {
+        matches!(under, Under::Thing(thing) if !counts.writes(&Root::Thing(thing), ty))
     }
 
     fn name(&mut self, row: RowKey, under: Under, missing: Vec<RowKey>) {
@@ -319,8 +322,8 @@ impl Looks<'_> {
         parent.or_else(|| self.counts.parent_of(row))
     }
 
-    fn is_closed(&self, under: Under) -> bool {
-        Places::is_closed(self.counts, under)
+    fn is_closed(&self, under: Under, ty: &str) -> bool {
+        Places::is_closed(self.counts, under, ty)
     }
 
     fn note(&mut self, row: RowKey, under: Under, event: &MEvent, parent: Option<Arc<str>>) {
@@ -344,10 +347,10 @@ impl Looks<'_> {
             return Ok(Under::Private);
         };
         let held = self.home(&row);
-        if held.is_some_and(|held| self.is_closed(held)) {
+        if held.is_some_and(|held| self.is_closed(held, ty)) {
             return Err(format!(
                 "{ty} {id} is under a root that another principal owns, and this store does not \
-                 write under it"
+                 write under it. A grant to write {ty} there would let it"
             ));
         }
         if event.change_type == MEventType::DEL {
@@ -360,7 +363,12 @@ impl Looks<'_> {
             self.note(row, held, event, parent);
             return Ok(held);
         }
-        let SharedAt::Below { parent, field } = kind else {
+        let SharedAt::Below {
+            parent,
+            field,
+            optional,
+        } = kind
+        else {
             let under = held.unwrap_or(Under::New(self.next));
             if under == Under::New(self.next) {
                 self.next = self.next.saturating_add(1);
@@ -369,9 +377,21 @@ impl Looks<'_> {
             return Ok(under);
         };
         let Some(parent_id) = event.item.get(field).and_then(Value::as_str) else {
-            return Err(format!(
-                "{ty} {id} is shared below a {parent}, and names none in `{field}`"
-            ));
+            if !optional {
+                return Err(format!(
+                    "{ty} {id} is shared below a {parent}, and names none in `{field}`"
+                ));
+            }
+            // A row with no parent is under no root that is shared.
+            if held.is_some_and(|held| held != Under::Private) {
+                return Err(format!(
+                    "{ty} {id} names no {parent} in `{field}` any more, and so would move from \
+                     the root of its {parent} to this server's own. A row keeps its root. Remove \
+                     the row and write a new one"
+                ));
+            }
+            self.note(row, Under::Private, event, None);
+            return Ok(Under::Private);
         };
         let above_row: RowKey = (parent.into(), parent_id.into());
         let Some(above) = self.home(&above_row) else {
@@ -380,16 +400,18 @@ impl Looks<'_> {
                  A row is under the root of its parent, so the parent is written first"
             ));
         };
-        if self.is_closed(above) {
+        if self.is_closed(above, ty) {
             return Err(format!(
                 "{ty} {id} would be under the root of {parent} {parent_id}, which another \
-                 principal owns, and this store does not write under it"
+                 principal owns, and this store does not write under it. A grant to write {ty} \
+                 there would let it"
             ));
         }
         if held.is_some_and(|held| held != above) {
             return Err(format!(
                 "{ty} {id} would move to {parent} {parent_id}, which is under another root. A \
-                 row keeps its root. Remove the row and write a new one"
+                 row keeps its root, and whoever reads the old root would go on reading the \
+                 row. Remove the row and write a new one"
             ));
         }
         // NOTE(ts): a removal takes the rows below along one after the other,
