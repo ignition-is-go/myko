@@ -39,6 +39,7 @@ mod auth_start;
 pub use auth_start::MykoServerAuth;
 pub mod client_registry;
 mod client_session;
+mod compute_gate;
 mod context;
 pub mod dispatch_metrics;
 mod durable_store;

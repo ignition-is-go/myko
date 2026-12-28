@@ -1115,6 +1115,25 @@ fn apply_related_edge_diff<E, F>(
     }
 }
 
+/// Runs `write` while no other callback of the same watch runs, and lets the
+/// next one in before anything that `write` wrote is delivered.
+///
+/// The delivery can want the lock on another thread and wait for it: a batch
+/// that closes hands a wave of many cells to a pool, and callbacks of this
+/// watch can be among them, also for a write that another thread made. What
+/// two callbacks write is still delivered in the order in which they ran,
+/// since the output keeps the order of its rows from when they are stored.
+///
+/// Reentrant, as a new subscription calls back at once on this thread.
+fn in_turn<T>(dispatch: &parking_lot::ReentrantMutex<()>, write: impl FnOnce() -> T) -> T {
+    let turn = dispatch.lock();
+    hyphae::batch(move || {
+        let written = write();
+        drop(turn);
+        written
+    })
+}
+
 fn install_related_target_subscription(
     state: &Arc<Mutex<RelatedEntityWatchState>>,
     dispatch: &Arc<parking_lot::ReentrantMutex<()>>,
@@ -1131,36 +1150,32 @@ fn install_related_target_subscription(
     let output_for_target = output;
     let target_for_callback = target_id.clone();
     let guard = cell.subscribe(move |signal| {
-        let _dispatch_guard = dispatch_for_target.lock();
         let Signal::Value(value) = signal else {
             return;
         };
-        let Some(state) = state_weak.upgrade() else {
+        let (Some(state), Some(output)) = (state_weak.upgrade(), output_for_target.upgrade())
+        else {
             return;
         };
-        let is_current = {
-            let state = state
+        in_turn(&dispatch_for_target, || {
+            let is_current = state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .targets
                 .get(&target_for_callback)
-                .is_some_and(|target| target.generation == generation)
-        };
-        if !is_current {
-            return;
-        }
-        let Some(output) = output_for_target.upgrade() else {
-            return;
-        };
-        match value.as_ref() {
-            Some(item) => {
-                output.insert(target_for_callback.clone(), item.clone());
+                .is_some_and(|target| target.generation == generation);
+            if !is_current {
+                return;
             }
-            None => {
-                output.remove(&target_for_callback);
+            match value.as_ref() {
+                Some(item) => {
+                    output.insert(target_for_callback.clone(), item.clone());
+                }
+                None => {
+                    output.remove(&target_for_callback);
+                }
             }
-        }
+        });
     });
 
     let mut guard = Some(guard);
@@ -1222,30 +1237,23 @@ fn collect_bulk_target_actions(
     }
 }
 
+/// Call it [`in_turn`].
 fn apply_related_output_actions(
     output: &hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>>,
     removals: Vec<Arc<str>>,
     upserts: Vec<(Arc<str>, Arc<dyn AnyItem>)>,
 ) {
-    let action_count = removals.len().saturating_add(upserts.len());
-    let apply = || {
-        if let [key] = removals.as_slice() {
-            output.remove(key);
-        } else if !removals.is_empty() {
-            output.remove_many(removals);
+    if let [key] = removals.as_slice() {
+        output.remove(key);
+    } else if !removals.is_empty() {
+        output.remove_many(removals);
+    }
+    if upserts.len() == 1 {
+        if let Some((key, value)) = upserts.into_iter().next() {
+            output.insert(key, value);
         }
-        if upserts.len() == 1 {
-            if let Some((key, value)) = upserts.into_iter().next() {
-                output.insert(key, value);
-            }
-        } else if !upserts.is_empty() {
-            output.insert_many(upserts);
-        }
-    };
-    if action_count == 1 {
-        apply();
-    } else {
-        hyphae::batch(apply);
+    } else if !upserts.is_empty() {
+        output.insert_many(upserts);
     }
 }
 
@@ -1262,26 +1270,24 @@ fn install_bulk_target_subscription(
     };
     let output_for_diffs = output_for_hydration.downgrade();
     let guard = store.subscribe_diffs(move |diff| {
-        let _dispatch_guard = dispatch_for_store.lock();
-        let Some(state) = state_weak.upgrade() else {
+        let (Some(state), Some(output)) = (state_weak.upgrade(), output_for_diffs.upgrade()) else {
             return;
         };
-        let (upserts, removals) = {
-            let state = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.bulk_targets {
-                return;
-            }
-            let mut upserts = Vec::new();
-            let mut removals = Vec::new();
-            collect_bulk_target_actions(diff, &state, &mut upserts, &mut removals);
-            (upserts, removals)
-        };
-        let Some(output) = output_for_diffs.upgrade() else {
-            return;
-        };
-        apply_related_output_actions(&output, removals, upserts);
+        in_turn(&dispatch_for_store, || {
+            let (upserts, removals) = {
+                let state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.bulk_targets {
+                    return;
+                }
+                let mut upserts = Vec::new();
+                let mut removals = Vec::new();
+                collect_bulk_target_actions(diff, &state, &mut upserts, &mut removals);
+                (upserts, removals)
+            };
+            apply_related_output_actions(&output, removals, upserts);
+        });
     });
 
     let mut guard = Some(guard);
@@ -1341,11 +1347,10 @@ where
     let store_for_edges = target_store.clone();
     let dispatch_for_edges = dispatch;
     let edge_guard = edges.subscribe_diffs(move |diff| {
-        let _dispatch_guard = dispatch_for_edges.lock();
         let Some(output) = output_for_edges.upgrade() else {
             return;
         };
-        let retired = hyphae::batch(|| {
+        let retired = in_turn(&dispatch_for_edges, || {
             let mut retired = Vec::new();
             let mut added = Vec::new();
             let mut bulk_guards = Vec::new();
@@ -1402,8 +1407,7 @@ where
                     );
                 }
             }
-            drop(bulk_guards);
-            retired
+            (retired, bulk_guards)
         });
         drop(retired);
     });
@@ -3495,15 +3499,15 @@ impl GraphIndex {
             select(self, &current)
         };
         let snapshots = hyphae::Cell::new(Arc::new(initial));
-        let dispatch = Arc::new(parking_lot::ReentrantMutex::new(()));
 
         let snapshots_weak = snapshots.downgrade();
         let graph_weak = Arc::downgrade(self);
         let selection_for_diffs = selection.clone();
         let select_for_diffs = select.clone();
-        let dispatch_for_diffs = dispatch.clone();
+        // The writer of the edge holds the authority, in its open batch. So
+        // the snapshots are taken and set in one order, here and where the
+        // window moves.
         let callback: Arc<GraphWatchCallback> = Arc::new(move |diff| {
-            let _dispatch_guard = dispatch_for_diffs.lock();
             let Some(graph) = graph_weak.upgrade() else {
                 return;
             };
@@ -3532,55 +3536,32 @@ impl GraphIndex {
 
         let snapshots_weak = snapshots.downgrade();
         let graph_weak = Arc::downgrade(self);
-        let dispatch_for_window = dispatch.clone();
-        let selection_for_window = selection.clone();
-        let select_for_window = select.clone();
-        let set_window = move |next: Option<crate::wire::QueryWindow>| {
-            let _dispatch_guard = dispatch_for_window.lock();
-            let Some(graph) = graph_weak.upgrade() else {
+        let move_to = Arc::new(move |next: GraphWindowSelection| {
+            let (Some(graph), Some(snapshots)) = (graph_weak.upgrade(), snapshots_weak.upgrade())
+            else {
                 return;
             };
-            let next_snapshot = {
-                let _authority = graph.lock_authority();
-                let mut current = selection_for_window
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let next = GraphWindowSelection::Offset(next);
-                if *current == next {
-                    return;
-                }
-                *current = next;
-                select_for_window(&graph, &current)
-            };
-            if let Some(snapshots) = snapshots_weak.upgrade() {
-                snapshots.set(Arc::new(next_snapshot));
-            }
-        };
-
-        let snapshots_weak = snapshots.downgrade();
-        let graph_weak = Arc::downgrade(self);
-        let set_cursor_window = move |next: crate::wire::QueryCursorWindow| {
-            if next.validate().is_err() {
-                return;
-            }
-            let _dispatch_guard = dispatch.lock();
-            let Some(graph) = graph_weak.upgrade() else {
-                return;
-            };
-            let next_snapshot = {
-                let _authority = graph.lock_authority();
+            let authority = graph.lock_authority();
+            hyphae::batch(|| {
                 let mut current = selection
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let next = GraphWindowSelection::Cursor(next);
-                if *current == next {
-                    return;
+                if *current != next {
+                    *current = next;
+                    snapshots.set(Arc::new(select(&graph, &current)));
                 }
-                *current = next;
-                select(&graph, &current)
-            };
-            if let Some(snapshots) = snapshots_weak.upgrade() {
-                snapshots.set(Arc::new(next_snapshot));
+                drop(current);
+                // Before the batch closes: a subscriber can write an edge.
+                drop(authority);
+            });
+        });
+        let move_cursor_to = Arc::clone(&move_to);
+        let set_window = move |next: Option<crate::wire::QueryWindow>| {
+            move_to(GraphWindowSelection::Offset(next))
+        };
+        let set_cursor_window = move |next: crate::wire::QueryCursorWindow| {
+            if next.validate().is_ok() {
+                move_cursor_to(GraphWindowSelection::Cursor(next));
             }
         };
 

@@ -1403,7 +1403,7 @@ pub(crate) struct Partitions {
     /// read on root made from inside one of their waves.
     alive: Mutex<Vec<Weak<Partition>>>,
     placements: HashMap<&'static str, Placements>,
-    /// Serializes opening, closing and re-routing.
+    /// Serializes opening, closing and re-routing, see [`Self::rearrange`].
     topology: Mutex<()>,
     /// These partitions, for a write that lands after the call that sent it.
     this: Weak<Self>,
@@ -1899,23 +1899,36 @@ impl Partitions {
     }
 
     pub(crate) fn open(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
-        let _topology = self.topology.lock();
-        self.open_held(key)
+        self.rearrange(|| self.open_held(key))
+    }
+
+    /// Runs `work` while nobody else opens, closes or re-routes, and lets the
+    /// next one in before root delivers what `work` sent through it. What root
+    /// delivers can open a partition too, here or on a thread that this one
+    /// waits for.
+    fn rearrange<T>(&self, work: impl FnOnce() -> T) -> T {
+        let topology = self.topology.lock();
+        hyphae::batch(move || {
+            let done = work();
+            drop(topology);
+            done
+        })
     }
 
     /// Opens or closes the partition of a lifecycle row, as root has the row
     /// now. Two writes of the row can come here in the other order than they
     /// had in memory, and whoever comes last sees what both left.
     fn follow_lifecycle(self: &Arc<Self>, row: &Item) {
-        let _topology = self.topology.lock();
-        let (registry, id) = (&self.root.registry, row.id());
-        let is_there = registry.one_row(row.entity_type(), &id).is_some();
-        let key = PartitionKey(id);
-        if is_there {
-            drop(self.open_held(key));
-        } else {
-            self.close_held(&key);
-        }
+        self.rearrange(|| {
+            let (registry, id) = (&self.root.registry, row.id());
+            let is_there = registry.one_row(row.entity_type(), &id).is_some();
+            let key = PartitionKey(id);
+            if is_there {
+                drop(self.open_held(key));
+            } else {
+                self.close_held(&key);
+            }
+        });
     }
 
     /// [`Self::open`] for a caller that holds the topology.
@@ -1970,12 +1983,13 @@ impl Partitions {
     /// Start `starter` in every open partition now and in each one opened
     /// later, until the returned handle drops.
     pub(crate) fn run_in_each(self: &Arc<Self>, starter: &Starter) -> PartitionServices {
-        let _topology = self.topology.lock();
         let id = self.next_service.fetch_add(1, Ordering::Relaxed);
-        self.services.lock().insert(id, Arc::clone(starter));
-        for partition in self.all() {
-            self.start_service(&partition, id, Arc::clone(starter));
-        }
+        self.rearrange(|| {
+            self.services.lock().insert(id, Arc::clone(starter));
+            for partition in self.all() {
+                self.start_service(&partition, id, Arc::clone(starter));
+            }
+        });
         PartitionServices(Services::Each {
             partitions: self.this.clone(),
             id,
@@ -2020,8 +2034,7 @@ impl Partitions {
     }
 
     pub(crate) fn close(&self, key: &PartitionKey) {
-        let _topology = self.topology.lock();
-        self.close_held(key);
+        self.rearrange(|| self.close_held(key));
     }
 
     /// [`Self::close`] for a caller that holds the topology.
@@ -2657,8 +2670,7 @@ impl Partitions {
             if affected.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
-            let _topology = self.topology.lock();
-            self.reroute_rows(routed, None, affected);
+            self.rearrange(|| self.reroute_rows(routed, None, affected));
         }
         if self
             .schema

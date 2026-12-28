@@ -106,7 +106,26 @@ impl AccessGate {
     /// Run `action` holding the gate exclusively when `exclusive`, shared
     /// when `shared`, and not at all otherwise. A thread already holding it
     /// keeps what it holds.
+    ///
+    /// The gate is let go before what `action` wrote is delivered: a write
+    /// that the delivery makes on another thread wants the gate, and the
+    /// delivery waits for it.
     pub(crate) fn hold<T>(&self, exclusive: bool, shared: bool, action: impl FnOnce() -> T) -> T {
+        if !exclusive && !shared {
+            return action();
+        }
+        hyphae::batch(|| self.hold_through(exclusive, shared, action))
+    }
+
+    /// [`Self::hold`] for an `action` that must not run in a batch, since it
+    /// waits for a partition. What it writes can be delivered with the gate
+    /// held.
+    pub(crate) fn hold_through<T>(
+        &self,
+        exclusive: bool,
+        shared: bool,
+        action: impl FnOnce() -> T,
+    ) -> T {
         if !exclusive && !shared {
             return action();
         }
