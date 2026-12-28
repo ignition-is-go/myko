@@ -1,0 +1,24 @@
+¶ditem©dbodyyõ## What happens
+
+A page of a windowed graph query can keep an old version of a row after the row changed, until something else changes the page.
+
+## Cause (read from code)
+
+`WindowedQuerySource::from_map`, `libs/myko/core/src/core/query/cell.rs:100`, decides with `affects_page(diff, &current.entries)` whether an update matters. `current` is read from the `snapshots` cell. While a batch is open on any thread, hyphae 4.1.0 puts off a `set` of that cell. So the next change is judged against a page that is about to be replaced. If the changed row is only on the new page, the update is dropped.
+
+The generated graph related and neighbor queries use `from_map` for a window: `libs/myko/core/src/core/graph.rs:725` and `:754`.
+
+## Evidence
+
+- Measured on feat/federation: 37 pages with an old row at rest in a long random model run.
+- Not run on `main`. The function is there with the same check (read at 3a8b76e8a).
+
+## Suggested fix
+
+Keep the page that the callback last computed in state of its own, under the `dispatch` lock, and judge each change against that. Do not read it back from the cell.
+
+`dispatch` is also held over `snapshots.set`, which is the pattern of the deadlock issue "Server stops delivering when a lock is held over a hyphae batch". Fix both in one change.
+
+## Done when
+
+A test holds a batch open on another thread, moves the page, changes a row that is only on the new page, and sees the new version at rest.gcreatedx2026-12-28T20:00:27.287512ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx e1dabd48a0e0411199dfb46f24e13d26flabelsÅcbughprioritybP1iprojectIdx de9416570df4447d8687b0103b13ae27etitlex6A windowed graph query can keep an old row on its pagejchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.287627Zbtxx$0a5b6229-76a9-4eba-b73a-efcf56467231hsourceIdgmalcolm
