@@ -431,6 +431,7 @@ impl View for Set {
     fn vouched_waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
         let mut waiting = self.waiting(root, key);
         waiting.retain(|id| self.is_vouched(root, id));
+        waiting.sort_by_key(|id| (self.kept.get(id).map(|kept| kept.number), *id));
         waiting
     }
 

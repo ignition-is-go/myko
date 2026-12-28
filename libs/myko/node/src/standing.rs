@@ -449,7 +449,8 @@ pub trait View {
     /// others only with one.
     fn vouched_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
 
-    /// Those of [`Self::waiting`] whose proof such a statement accepts.
+    /// Those of [`Self::waiting`] whose proof such a statement accepts, in the
+    /// order of their numbers. An answer names the first that bears on it.
     fn vouched_waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
 
     /// The newest version of `record` that a permitted entry carries.

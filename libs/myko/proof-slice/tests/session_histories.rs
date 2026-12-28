@@ -3170,7 +3170,8 @@ fn setting(name: &str, default: u64) -> u64 {
 /// 57001553 and 57012046 the founding of the lender reached nobody. In 57006228
 /// a key forks under a thing whose founding reached nobody. In 57025800 a guest
 /// holds a write by a signer whose right is gone, which names a sign-in that it
-/// may not read.
+/// may not read. In 407000486 two removals through a session wait, and a node
+/// named another of them than the function did.
 #[test]
 fn histories_that_disagreed_before_agree() {
     for seed in [203_397, 210_783, 300_312, 402_465] {
@@ -3183,6 +3184,8 @@ fn histories_that_disagreed_before_agree() {
         let (_, failures) = span_of_histories(seed, seed + 1, Drawn::Timed);
         assert_eq!(failures, Vec::<String>::new());
     }
+    let (_, failures) = span_of_histories(407_000_486, 407_000_487, Drawn::Crossed);
+    assert_eq!(failures, Vec::<String>::new());
 }
 
 #[test]
