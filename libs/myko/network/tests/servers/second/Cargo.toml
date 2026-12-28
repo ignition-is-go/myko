@@ -10,4 +10,5 @@ publish = false
 workspace = true
 
 [dependencies]
+two-servers-rows = { path = "../rows" }
 two-servers-types = { path = "../types" }

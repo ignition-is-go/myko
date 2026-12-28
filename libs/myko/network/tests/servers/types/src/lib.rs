@@ -1,5 +1,5 @@
-//! Test only. The types that both programs of the two-server test know, and
-//! the program itself: a server on a node store that joins the network the
+//! Test only. The root type that both programs of the two-server test know,
+//! and the program itself: a server on a node store that joins the network the
 //! environment names, and does what the test asks on its standard input.
 //!
 //! Each line that comes in is one ask as JSON, and each gets one line as its
@@ -10,12 +10,16 @@ use std::{
     io::{BufRead as _, Write as _},
     path::PathBuf,
     process::ExitCode,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use myko::{
-    command::{CommandContext, CommandHandler as _},
+    command::{CommandContext, CommandHandler as _, CommandHandlerRegistration},
+    request::RequestContext,
     entities::access::{GiveRootAccess, RemoveRootAccess},
     prelude::ToValue as _,
     server::MykoServerContext,
@@ -34,48 +38,7 @@ mod project {
     }
 }
 
-mod note {
-    use myko::prelude::*;
-
-    use super::project::{ConnectProject, ConnectProjectId};
-
-    /// A row under a project that both programs know.
-    #[myko_item(shared(below = project_id))]
-    pub struct ConnectNote {
-        #[belongs_to(ConnectProject)]
-        pub project_id: ConnectProjectId,
-        pub text: String,
-    }
-}
-
-mod file {
-    use myko::prelude::*;
-
-    use super::project::ConnectProjectId;
-
-    /// A row that can sit below a project and is not removed with it. One
-    /// that names no project stays at the server that made it.
-    #[myko_item(shared(below = project_id))]
-    pub struct ConnectFile {
-        pub project_id: Option<ConnectProjectId>,
-        pub name: String,
-    }
-}
-
-mod secret {
-    use myko::prelude::*;
-
-    /// A row that never leaves the server.
-    #[myko_item(local)]
-    pub struct ConnectSecret {
-        pub text: String,
-    }
-}
-
-pub use file::*;
-pub use note::*;
 pub use project::*;
-pub use secret::*;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -132,6 +95,34 @@ fn access(ctx: &MykoServerContext, ask: &Value, give: bool) -> Result<Value, Fai
     Ok(json!({}))
 }
 
+/// Runs a command as the server does for a client: by its name, as one
+/// operation, and answered once the store has what it wrote.
+fn command(ctx: &MykoServerContext, ask: &Value) -> Result<Value, Failure> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let name = text(ask, "name")?.to_owned();
+    let args = ask.get("args").cloned().unwrap_or_else(|| json!({}));
+    let registered = myko::inventory::iter::<CommandHandlerRegistration>();
+    let registration = registered
+        .into_iter()
+        .find(|registration| registration.command_id == name)
+        .ok_or_else(|| format!("this program has no command {name}"))?;
+    // A start begins at the time, so no transaction has the id of an earlier
+    // one.
+    let since = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let count = COUNT.fetch_add(1, Ordering::SeqCst);
+    let tx: Arc<str> = format!("tx-{since}-{count}").into();
+    let request = RequestContext::from_client(Arc::clone(&tx), "the test".into(), ctx.host_id);
+    let context = CommandContext::new(name.as_str().into(), Arc::new(request), Arc::new(ctx.clone()));
+    let executor = (registration.factory)();
+    let (result, unstored) = ctx.operate(|| executor.execute_from_value(args, context));
+    let (told, answered) = flume::bounded(1);
+    unstored.when_stored(move |stored| {
+        drop(told.send(myko::command::answer(result, stored, &tx, &name)));
+    });
+    let result = answered.recv()?.map_err(|error| error.message)?;
+    Ok(json!({ "result": result }))
+}
+
 fn answer(server: &MykoServer, store: &NodeStore, ask: &Value) -> Result<Value, Failure> {
     let ctx = server.ctx();
     match text(ask, "do")? {
@@ -161,6 +152,7 @@ fn answer(server: &MykoServer, store: &NodeStore, ask: &Value) -> Result<Value, 
             rows.sort_by_key(|row| row.get("id").and_then(Value::as_str).map(ToOwned::to_owned));
             Ok(json!({ "rows": rows }))
         }
+        "command" => command(&ctx, ask),
         "give" => access(&ctx, ask, true),
         "remove" => access(&ctx, ask, false),
         "health" => Ok(json!({ "health": server.network_health() })),

@@ -3130,6 +3130,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// its place is founded here, by the first write under it.
     fn root_of(&mut self, write: &Write, ty: &TypeName) -> Result<Root, Fault> {
         let private = Root::Principal(self.owner);
+        // The founding gives the package of the root's type its level, and a
+        // holder cannot open the root for another. So a new root is opened
+        // for every package of this build at once.
+        let mut is_new = false;
         let root = match write.under {
             Under::Private => return Ok(private),
             Under::Thing(thing) => Root::Thing(thing),
@@ -3137,14 +3141,15 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Some(thing) => Root::Thing(*thing),
                 // A removal of a row that never had an entry founds nothing.
                 None if write.record.event.change_type == MEventType::DEL => return Ok(private),
-                None => Root::Thing(self.found(new, ty)?),
+                None => {
+                    is_new = true;
+                    Root::Thing(self.found(new, ty)?)
+                }
             },
         };
-        if matches!(
-            self.net.node().level(&root, &ty.package),
-            myko_node::LevelReading::Unrecorded
-        ) {
-            if !self.counting.counts.read().writes_under(&root) {
+        let level = self.net.node().level(&root, &ty.package);
+        if is_new || matches!(level, myko_node::LevelReading::Unrecorded) {
+            if !is_new && !self.counting.counts.read().writes_under(&root) {
                 return Err(Fault::Refused(format!(
                     "{ty} would be under a root that another principal owns, and its owner has \
                      not opened the root for the package {}. Only the owner does that",

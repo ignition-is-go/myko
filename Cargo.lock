@@ -10736,6 +10736,17 @@ dependencies = [
  "myko",
  "serde",
  "serde_json",
+ "two-servers-rows",
+ "two-servers-types",
+]
+
+[[package]]
+name = "two-servers-rows"
+version = "1.0.0"
+dependencies = [
+ "myko",
+ "serde",
+ "serde_json",
  "two-servers-types",
 ]
 
@@ -10743,6 +10754,7 @@ dependencies = [
 name = "two-servers-second"
 version = "1.0.0"
 dependencies = [
+ "two-servers-rows",
  "two-servers-types",
 ]
 

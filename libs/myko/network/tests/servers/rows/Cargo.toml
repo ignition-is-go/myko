@@ -1,0 +1,16 @@
+[package]
+name = "two-servers-rows"
+version = "1.0.0"
+edition = "2024"
+description = "Test only: the rows below the root type of the two-server test, in a package apart from it"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+myko.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+two-servers-types = { path = "../types" }

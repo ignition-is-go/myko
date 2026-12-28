@@ -12,6 +12,9 @@ pub struct StageCue {
     pub name: String,
 }
 
+// Linked for the types and the command that it registers.
+use two_servers_rows as _;
+
 fn main() -> std::process::ExitCode {
     two_servers_types::run()
 }

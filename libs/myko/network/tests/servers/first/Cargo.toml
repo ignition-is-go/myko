@@ -13,4 +13,5 @@ workspace = true
 myko.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+two-servers-rows = { path = "../rows" }
 two-servers-types = { path = "../types" }
