@@ -198,32 +198,24 @@ fn a_row_that_changes_right_after_the_page_came_to_it_is_shown_as_it_is() {
     assert_eq!(servers(&shown.entries), [("c".into(), "2".into())]);
 }
 
-/// Pages are delivered in the order in which they were made.
+/// Pages are delivered in the order in which they were made, also when the
+/// batch of an older one closes last.
 #[test]
-fn a_page_ends_as_its_last_row_and_window_say() {
-    alone("a_page_ends_as_its_last_row_and_window_say", || {
-        for _ in 0..300 {
-            let (rows, source, _) = paged();
-            std::thread::scope(|threads| {
-                for id in ["a", "c"] {
-                    let rows = &rows;
-                    threads.spawn(move || {
-                        for turn in 0..8 {
-                            put(rows, id, &turn.to_string());
-                        }
-                    });
-                }
-                threads.spawn(|| {
-                    for turn in 0..9 {
-                        source.set_window(page(turn % 2));
-                    }
-                });
-            });
-            Domain::root().flush();
-            let shown = source.snapshots().get();
-            assert_eq!(servers(&shown.entries), [("a".into(), "7".into())]);
-        }
+fn a_page_does_not_come_after_a_newer_one() {
+    let (_rows, source, _) = paged();
+    hyphae::batch(|| {
+        source.set_window(page(1));
+        std::thread::scope(|threads| {
+            threads.spawn(|| source.set_window(page(0)));
+        });
     });
+    // Another test can be the one that delivers it.
+    Domain::root().flush();
+    let shown = source.snapshots().get();
+    assert_eq!(
+        (ids(&shown.entries), &shown.window),
+        (vec!["a".into()], &page(0))
+    );
 }
 
 fn of_servers(servers: &[&str]) -> ClientQuery {
