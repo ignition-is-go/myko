@@ -118,7 +118,7 @@ impl Partition {
         };
         let (kind, id) = (edge.entity_type(), edge.id());
         let mut waits = false;
-        drop(self.take_when(kind, &id, |store| {
+        drop(self.take_when(kind, &id, |remove| {
             let _held = self.ctx.registry.hold_row(kind, &id);
             if self.transit.arrives(edge) == Arrival::Late {
                 return None;
@@ -127,7 +127,7 @@ impl Partition {
             self.remember(edge, MEventType::DEL);
             let key = Some(self.key.clone());
             partitions.waiting.put(key, edge, ends.to_vec());
-            store.remove(&id)
+            remove()
         }));
         if !waits {
             return;
@@ -252,10 +252,15 @@ impl Partitions {
             }
             // Held while the job is queued: a close finds it queued.
             let admitting = partition.admitting.read_recursive();
-            if *admitting {
-                let here = Arc::clone(&partition);
-                partition.follow(Box::new(move || here.domain.enter(|| here.bring_back())));
+            if !*admitting {
+                continue;
             }
+            let here = Arc::clone(&partition);
+            let ticket = partition.queue(Box::new(move || {
+                here.domain.enter(|| here.bring_back());
+            }));
+            drop(admitting);
+            partition.dispatch(ticket);
         }
     }
 

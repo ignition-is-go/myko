@@ -80,6 +80,12 @@ impl Tree {
         closure(&self.contents, &self.found, root, start)
     }
 
+    /// What `entity` is contained in itself. Those above it and the entity are
+    /// what it is among [`Tree::under`] of.
+    pub fn container(&self, root: Root, entity: &EntityRef) -> Option<&EntityRef> {
+        self.container.get(&(root, entity.clone()))
+    }
+
     /// Notes that an entry placed `entity` in `into`.
     pub fn place(&mut self, root: Root, entity: EntityRef, into: EntityRef) {
         if self.ever.entry((root, into)).or_default().insert(entity) {

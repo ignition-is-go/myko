@@ -415,6 +415,9 @@ macro_rules! submit_message_event {
 stored_types!(optional("DemoStatus"), optional("DemoTask"));
 
 #[cfg(test)]
+mod wave_lock_tests;
+
+#[cfg(test)]
 pub(crate) mod test_util {
     //! Shared by unit tests that exercise hyphae's reactive scheduler
     //! (subscribe/cascade/diff-count assertions at a specific instant).

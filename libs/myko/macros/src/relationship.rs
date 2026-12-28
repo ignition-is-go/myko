@@ -850,12 +850,15 @@ fn generate_search_report(local_type: &str) -> TokenStream {
                 &self,
                 ctx: #krate::prelude::ReportContext,
             ) -> impl #krate::prelude::Materialize<::std::sync::Arc<Self::Output>, #krate::prelude::Definite> {
-                let arc_ids = ctx.search(#local_type, &self.query, self.limit);
-                let ids: ::std::vec::Vec<#id_type_ident> = arc_ids
-                    .into_iter()
-                    .map(<#id_type_ident as ::std::convert::From<::std::sync::Arc<str>>>::from)
-                    .collect();
-                #krate::hyphae::Cell::new(::std::sync::Arc::new(#search_result_ident { ids })).lock()
+                use #krate::prelude::MapExt as _;
+                ctx.search_answer(#local_type, &self.query, self.limit).map(|found| {
+                    let ids: ::std::vec::Vec<#id_type_ident> = found
+                        .iter()
+                        .cloned()
+                        .map(<#id_type_ident as ::std::convert::From<::std::sync::Arc<str>>>::from)
+                        .collect();
+                    ::std::sync::Arc::new(#search_result_ident { ids })
+                })
             }
         }
     }

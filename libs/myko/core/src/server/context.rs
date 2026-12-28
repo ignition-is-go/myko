@@ -484,7 +484,7 @@ pub struct MykoServerContext {
     report_cache: Arc<DashMap<String, Arc<dyn ReportCacheEntryDyn>, ahash::RandomState>>,
     /// Per-key coordination for concurrent report/query/view computation.
     /// Prevents duplicate computation when multiple threads request the same key.
-    compute_gates: Arc<DashMap<String, Arc<std::sync::Mutex<()>>, ahash::RandomState>>,
+    compute_gates: super::compute_gate::ComputeGates,
     /// Cache keys of root builds that read a partitioned entity type, with
     /// that type. A cache hit on one is refused as its build was.
     refused_builds: Arc<DashMap<String, Arc<str>, ahash::RandomState>>,
@@ -603,7 +603,7 @@ impl MykoServerContext {
             query_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             view_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             report_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
-            compute_gates: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
+            compute_gates: super::compute_gate::ComputeGates::default(),
             refused_builds: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             ingest_buffers: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             history_replay,
@@ -686,7 +686,7 @@ impl MykoServerContext {
         partition.query_cache = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
         partition.view_cache = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
         partition.report_cache = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
-        partition.compute_gates = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
+        partition.compute_gates = self.compute_gates.of_partition(home.key.as_str());
         partition.refused_builds = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
         partition.ingest_buffers = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
         partition.causal_counters = Arc::new(CausalCounters::default());
@@ -1554,7 +1554,7 @@ impl MykoServerContext {
     }
 
     /// Internal SET: typed reduce (direct `Arc` store insert) followed by the
-    /// shared `apply_effects` tail, gated by `origin`.
+    /// shared `apply_effects_here` tail, gated by `origin`.
     pub(crate) fn set_with_origin<T>(
         &self,
         writer: &WriteAuthority,
@@ -1861,7 +1861,10 @@ impl MykoServerContext {
             crate::server::entity_set_stats::record_del(entity_type);
 
             // Reduce: remove from store
-            self.registry.get_or_create(entity_type).remove(&id_arc);
+            let store = self.registry.get_or_create(entity_type);
+            self.registry.step([entity_type], || {
+                store.remove(&id_arc);
+            });
             drop(held);
 
             // Search: remove from index
@@ -2938,7 +2941,10 @@ impl MykoServerContext {
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
                     let registry = &self.registry;
                     registry.with_mutation(|| {
-                        registry.get_or_create(&event.item_type).remove(&id.into());
+                        let store = registry.get_or_create(&event.item_type);
+                        registry.step([&*event.item_type], || {
+                            store.remove(&id.into());
+                        });
                     });
                 } else {
                     tracing::error!(entity_type = %event.item_type, "a logged delete names no id");
@@ -3147,12 +3153,20 @@ impl MykoServerContext {
         // transaction gate is never held waiting for it.
         let exclusive = writer.checks(items.iter());
         let shared = super::reaches_access(items.iter());
-        self.registry
-            .access_gate()
-            .hold(exclusive, shared, || match self.partitions() {
-                Some(partitions) => partitions.submit(self, items, change, origin, mode),
-                None => self.submit_local(items, change, origin, mode),
-            })
+        let gate = self.registry.access_gate();
+        let Some(partitions) = self.partitions() else {
+            return gate.hold(exclusive, shared, || {
+                self.submit_local(items, change, origin, mode)
+            });
+        };
+        if exclusive || shared {
+            // Whoever holds the gate waits for no partition, so the wait of a
+            // write for the partition it goes to comes first.
+            partitions.catch_up(&items);
+        }
+        gate.hold(exclusive, shared, || {
+            partitions.submit(self, items, change, origin, mode)
+        })
     }
 
     /// Whether a change of `items` can write other rows, by a relation or as
@@ -3791,7 +3805,9 @@ impl MykoServerContext {
             .graph_index
             .as_ref()
             .filter(|graph| graph.coordinates(item.as_ref(), change));
-        let _authority = coordinated_graph.map(|graph| graph.lock_authority());
+        // Let go before the batch below closes: what the batch delivers can write
+        // an edge, here or on a thread that this one waits for.
+        let authority = coordinated_graph.map(|graph| graph.lock_authority());
         let handed = if origin.should_persist() {
             self.make_first(std::iter::once((&item, change)))
         } else {
@@ -3864,11 +3880,22 @@ impl MykoServerContext {
                         .map_err(|error| Self::graph_error(item.as_ref(), error))
                 });
             persist_result?;
-            watch_result
+            watch_result?;
+            // Two writes of an edge have their effects in the order of the
+            // writes.
+            if authority.is_some() {
+                self.index(std::slice::from_ref(&item), change);
+                self.apply_effects_here(std::slice::from_ref(&item), change, origin, true)?;
+            }
+            drop(authority);
+            Ok(())
         })?;
 
-        self.index(std::slice::from_ref(&item), change);
-        self.apply_effects(std::slice::from_ref(&item), change, origin, true)?;
+        if coordinated_graph.is_none() {
+            self.index(std::slice::from_ref(&item), change);
+            self.apply_effects_here(std::slice::from_ref(&item), change, origin, true)?;
+        }
+        self.tell_partitions(std::slice::from_ref(&item), change, origin);
         let result =
             self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade);
         drop(item);
@@ -3877,7 +3904,7 @@ impl MykoServerContext {
 
     /// Single-item store reduce — **no allocation**. Records the stat and applies
     /// the store insert/remove for one item. Paired with
-    /// `apply_effects(slice::from_ref(&item), …)` by the single-item entry points
+    /// `apply_effects_here(slice::from_ref(&item), …)` by the single-item entry points
     /// so a single mutation never allocates a Vec or groups by type.
     fn reduce_one(&self, item: &Arc<dyn AnyItem>, change: MEventType) {
         let entity_type = item.entity_type();
@@ -3893,15 +3920,19 @@ impl MykoServerContext {
         match change {
             MEventType::SET => {
                 crate::server::entity_set_stats::record_set(entity_type);
-                self.registry
-                    .get_or_create(entity_type)
-                    .insert(item.id(), item.clone());
+                let store = self.registry.get_or_create(entity_type);
+                self.registry.step([entity_type], || {
+                    store.insert(item.id(), item.clone());
+                });
                 self.relationship_manager
                     .release_ensure_reservation_for_item(item.as_ref());
             }
             MEventType::DEL => {
                 crate::server::entity_set_stats::record_del(entity_type);
-                self.registry.get_or_create(entity_type).remove(&item.id());
+                let store = self.registry.get_or_create(entity_type);
+                self.registry.step([entity_type], || {
+                    store.remove(&item.id());
+                });
             }
         }
     }
@@ -3909,11 +3940,11 @@ impl MykoServerContext {
     /// The batch emission path (first-class). Groups `items` by entity type,
     /// applies one grouped store reduce per type (a single store diff each) for
     /// **all** groups before any cascade runs, then runs the shared
-    /// `apply_effects` tail per (same-type) group.
+    /// `apply_effects_here` tail per (same-type) group.
     ///
     /// Every batch entry point and the wire-ingest path funnel through here. The
     /// single-item entry points deliberately do **not** — they call
-    /// `reduce_one` + `apply_effects` directly to avoid the grouping/Vec cost.
+    /// `reduce_one` + `apply_effects_here` directly to avoid the grouping/Vec cost.
     #[allow(clippy::too_many_lines)]
     fn emit_grouped(
         &self,
@@ -3944,7 +3975,9 @@ impl MykoServerContext {
                 .flatten()
                 .any(|item| graph.coordinates(item.as_ref(), change))
         });
-        let _authority = coordinated_graph.map(|graph| graph.lock_authority());
+        // Let go before the batch below closes: what the batch delivers can write
+        // an edge, here or on a thread that this one waits for.
+        let authority = coordinated_graph.map(|graph| graph.lock_authority());
         if change == MEventType::SET
             && let Some(graph) = coordinated_graph
         {
@@ -4029,12 +4062,12 @@ impl MykoServerContext {
         //
         // Wrapped in `hyphae::batch` so N distinct types' stores settle in one
         // glitch-free drain instead of firing eagerly per type — but scoped to
-        // *only* this loop, not the `apply_effects` tail below. `by_type`
+        // *only* this loop, not the `apply_effects_here` tail below. `by_type`
         // guarantees each type's `diffs_cell` is set at most once in this loop,
         // which is the invariant `batch`'s last-write-wins coalescing needs
         // (`diffs_cell` carries diff *events*, not latest-value state, and
         // isn't `no_coalesce`-stamped — two sets to the same one in one window
-        // silently drops the first). `apply_effects` runs after this batch has
+        // silently drops the first). `apply_effects_here` runs after this batch has
         // already drained, specifically because cascades recurse back into
         // `emit_grouped` (e.g. `handle_belongs_to_cascade_batch` ->
         // `publish_del_cascade_batch` -> `batch_del_dyn_with_origin` ->
@@ -4042,6 +4075,18 @@ impl MykoServerContext {
         // window — running effects outside the batch means that recursive call
         // opens its own fresh window instead of joining (and colliding with)
         // this one.
+        //
+        // With edges the effects run before the batch closes, since the
+        // authority has to cover them and must not be held while it delivers.
+        // Every cascade of such a write waits in the causal queue meanwhile.
+        //
+        // Effects: search + cascade + produce, per same-type group.
+        let effects = || {
+            by_type.values().try_for_each(|group| {
+                self.index(group, change);
+                self.apply_effects_here(group, change, origin, true)
+            })
+        };
         hyphae::batch(|| -> Result<(), PersistError> {
             let first = |item: &Arc<dyn AnyItem>| {
                 origin.should_persist() && self.hands_over_first(item.entity_type())
@@ -4062,6 +4107,9 @@ impl MykoServerContext {
             } else {
                 HashMap::new()
             };
+            // Made ready first, so that the step holds only the calls to the
+            // stores.
+            let (mut sets, mut dels) = (Vec::new(), Vec::new());
             for (entity_type, group) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
                 for item in group {
@@ -4075,7 +4123,7 @@ impl MykoServerContext {
                             crate::server::entity_set_stats::record_set(entity_type);
                             entries.push((item.id(), item.clone()));
                         }
-                        store.insert_many(entries);
+                        sets.push((store, entries));
                     }
                     MEventType::DEL => {
                         let mut ids: Vec<Arc<str>> = Vec::with_capacity(group.len());
@@ -4083,10 +4131,21 @@ impl MykoServerContext {
                             crate::server::entity_set_stats::record_del(entity_type);
                             ids.push(item.id());
                         }
-                        store.remove_many(ids);
+                        dels.push((store, ids));
                     }
                 }
             }
+            let types = by_type.keys().map(|entity_type| -> &str { entity_type });
+            self.registry.step(types, || {
+                for (store, entries) in sets {
+                    store.insert_many(entries);
+                    crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
+                }
+                for (store, ids) in dels {
+                    store.remove_many(ids);
+                    crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
+                }
+            });
 
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
@@ -4129,13 +4188,19 @@ impl MykoServerContext {
                 Ok(())
             };
             mutation_result?;
-            watch_result
+            watch_result?;
+            if authority.is_some() {
+                effects()?;
+            }
+            drop(authority);
+            Ok(())
         })?;
 
-        // Effects: search + cascade + produce, per same-type group.
+        if coordinated_graph.is_none() {
+            effects()?;
+        }
         for group in by_type.values() {
-            self.index(group, change);
-            self.apply_effects(group, change, origin, true)?;
+            self.tell_partitions(group, change, origin);
         }
         self.tell_sagas_of_late(&late, change, origin);
         self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade)
@@ -4175,7 +4240,9 @@ impl MykoServerContext {
                     .iter()
                     .any(|item| graph.coordinates(item.as_ref(), MEventType::SET))
         });
-        let _authority = coordinated_graph.map(|graph| graph.lock_authority());
+        // Let go before the batch below closes: what the batch delivers can write
+        // an edge, here or on a thread that this one waits for.
+        let authority = coordinated_graph.map(|graph| graph.lock_authority());
         if let (Some(graph), Some(expected)) = (coordinated_graph, expected_graph_generation)
             && graph.generation() != expected
         {
@@ -4322,6 +4389,19 @@ impl MykoServerContext {
             false
         };
 
+        let effects = || {
+            // A cascade reads the relation indexes. The indexes follow all of
+            // the replacement before any of it cascades, so a row that it
+            // moved away from a deleted one does not go with that one.
+            for (deletes, upserts) in by_type.values() {
+                self.index(deletes, MEventType::DEL);
+                self.index(upserts, MEventType::SET);
+            }
+            by_type.values().try_for_each(|(deletes, upserts)| {
+                self.apply_effects_here(deletes, MEventType::DEL, origin, true)?;
+                self.apply_effects_here(upserts, MEventType::SET, origin, true)
+            })
+        };
         hyphae::batch(|| -> Result<(), PersistError> {
             let first = |item: &Arc<dyn AnyItem>| {
                 !prepersisted
@@ -4338,6 +4418,9 @@ impl MykoServerContext {
             if origin.should_persist() {
                 self.overtake(effective_deletes.iter().chain(upserts));
             }
+            // Made ready first, so that the step holds only the calls to the
+            // stores.
+            let mut ready = Vec::with_capacity(by_type.len());
             for (entity_type, (type_deletes, type_upserts)) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
                 let mut changes =
@@ -4380,8 +4463,15 @@ impl MykoServerContext {
                             ),
                     );
                 }
-                store.apply_batch(changes);
+                ready.push((store, changes));
             }
+            let types = by_type.keys().map(|entity_type| -> &str { entity_type });
+            self.registry.step(types, || {
+                for (store, changes) in ready {
+                    store.apply_batch(changes);
+                    crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
+                }
+            });
 
             for item in &effective_deletes {
                 let old = old_by_key
@@ -4429,23 +4519,19 @@ impl MykoServerContext {
                     .publish_watch_changes(graph_watch_changes)
                     .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
             }
+            if authority.is_some() {
+                effects()?;
+            }
+            drop(authority);
             Ok(())
         })?;
 
-        // A cascade reads the relation indexes. The indexes follow all of the
-        // replacement before any of it cascades, so a row that it moved away
-        // from a deleted one does not go with that one.
-        for (type_deletes, type_upserts) in by_type.values() {
-            for (items, change) in [
-                (type_deletes, MEventType::DEL),
-                (type_upserts, MEventType::SET),
-            ] {
-                self.index(items, change);
-            }
+        if coordinated_graph.is_none() {
+            effects()?;
         }
         for (type_deletes, type_upserts) in by_type.values() {
-            self.apply_effects(type_deletes, MEventType::DEL, origin, true)?;
-            self.apply_effects(type_upserts, MEventType::SET, origin, true)?;
+            self.tell_partitions(type_deletes, MEventType::DEL, origin);
+            self.tell_partitions(type_upserts, MEventType::SET, origin);
         }
         for (item, change) in late {
             self.tell_sagas_of_late(&[item], change, origin);
@@ -4462,7 +4548,7 @@ impl MykoServerContext {
     /// (zero alloc); `emit_grouped` passes each type-group. The type-erased
     /// produce path is equivalent to the typed one (`MEvent::from_item` ≡
     /// `MEvent::set_from_value(item.to_value())`, modulo the fresh `created_at`/`tx`).
-    fn apply_effects(
+    fn apply_effects_here(
         &self,
         items: &[Arc<dyn AnyItem>],
         change: MEventType,
@@ -4515,6 +4601,13 @@ impl MykoServerContext {
             }
         }
 
+        Ok(())
+    }
+
+    /// The effects that a write of shared rows has in the partitions. Apart
+    /// from the effects here, and never with a lock held: a partition can be
+    /// waited for, and root's deliveries can run meanwhile.
+    fn tell_partitions(&self, items: &[Arc<dyn AnyItem>], change: MEventType, origin: Origin) {
         if change == MEventType::SET {
             self.ends_came(items);
         }
@@ -4523,8 +4616,6 @@ impl MykoServerContext {
         {
             partitions.shared_write_applied(items, change, origin.should_cascade(change));
         }
-
-        Ok(())
     }
 
     /// Bring the search index and the relationship indexes to a change of
@@ -5551,8 +5642,9 @@ impl MykoServerContext {
 
     /// Compute-gate + double-checked caching shared by `query_map_untyped` and
     /// `view_map_untyped`. Returns the cached untyped map on a fast-path or
-    /// post-gate hit; otherwise runs `build` exactly once under the per-key
-    /// compute gate, caches the result, and releases the gate.
+    /// post-gate hit; otherwise runs `build` under the per-key compute gate,
+    /// caches the result, and releases the gate. Who must not wait for the
+    /// gate builds it too, see [`ComputeGates`](super::compute_gate::ComputeGates).
     ///
     /// `build` is the only per-caller difference — each caller keeps its exact
     /// request-wrap and `cell_factory` invocation (queries pass
@@ -5569,14 +5661,7 @@ impl MykoServerContext {
             return cell;
         }
 
-        let gate = self
-            .compute_gates
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-            .clone();
-        let _lock = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let building = self.compute_gates.enter(key);
 
         // Re-check after gate
         if let Some(cell) = Self::try_get_cached(cache, key) {
@@ -5586,15 +5671,14 @@ impl MykoServerContext {
 
         let (computed, refused) = watch_root_reads(|| self.in_domain(compute));
         self.remember_refusal(key, refused);
+        // One that could not wait can have built it meanwhile. Everybody has
+        // the same one from here on.
+        if let Some(cell) = Self::try_get_cached(cache, key) {
+            return cell;
+        }
         cache.insert(key.to_string(), MapCacheEntry::new(&computed));
-        // The gate's only job was deduping concurrent first-computation; once
-        // the cache entry above is visible, any racing caller's re-check will
-        // hit it directly, gate or no gate. Removing it here — rather than
-        // never, which is a compute_gates memory leak that grows with every
-        // distinct query/param combination ever computed — is safe regardless
-        // of ordering relative to `_lock`'s drop, since a fresh gate + a cache
-        // hit on re-check behaves identically to blocking on the old gate.
-        self.compute_gates.remove(key);
+        // Whoever waited finds the answer in the cache now.
+        drop(building);
         computed
     }
 
@@ -5722,16 +5806,30 @@ impl MykoServerContext {
         let query_item_type = Q::query_item_type_static();
         let store = self.registry.get_or_create(&query_item_type);
 
-        let read = request.read_access();
+        let mut read = request.read_access();
         let query_context = Arc::new(QueryContext { req: request });
         let query = Arc::new(query);
+
+        // Nothing else knows what such a query gives.
+        if query.snapshot_route().is_none()
+            && let Some(rows) =
+                crate::query::built_now(&query, &query_context, &Arc::new(self.clone()))
+        {
+            return rows
+                .iter()
+                .filter_map(|row| {
+                    downcast_any_item_arc::<Q::Item>(row, "MykoServerContext::query_snapshot")
+                })
+                .collect();
+        }
 
         let scoped = crate::query::registered_entity_source(
             &crate::query::QueryBuildContext::new(
                 query_context.clone(),
                 self.registry.clone(),
                 Some(Arc::new(self.clone())),
-            ),
+            )
+            .giving(&query_item_type),
             &query_item_type,
             query.as_ref(),
         );
@@ -5756,7 +5854,7 @@ impl MykoServerContext {
         };
         candidates
             .into_iter()
-            .filter(|item| crate::query::readable_row(item.as_ref(), &read, self.registry.as_ref()))
+            .filter_map(|item| crate::query::readable_now(item, &mut read, &self.registry))
             .filter_map(|item| {
                 let typed_item =
                     downcast_any_item_arc::<Q::Item>(&item, "MykoServerContext::query_snapshot")?;
@@ -5806,14 +5904,8 @@ impl MykoServerContext {
 
         // NOTE(ts): Per-key gate prevents duplicate computation when multiple threads
         // request the same report concurrently. First thread computes, others wait.
-        let gate = self
-            .compute_gates
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-            .clone();
-        let _lock = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One that must not wait computes too.
+        let building = self.compute_gates.enter(&key);
 
         // Re-check after acquiring the gate — another thread may have computed while we waited.
         if let Some(cell) = self.try_get_cached_report::<R>(&key) {
@@ -5856,14 +5948,14 @@ impl MykoServerContext {
             watch_root_reads(|| self.in_domain(|| report.compute(nested_ctx).materialize()));
         drop(report);
         self.remember_refusal(&key, refused);
+        crate::server::report_cache_stats::record_miss(&report_id);
+        // As in `compute_or_cache`.
+        if let Some(cell) = self.try_get_cached_report::<R>(&key) {
+            return cell;
+        }
         self.report_cache
             .insert(key.clone(), Arc::new(ReportCacheEntry::new(&built)));
-        // See the matching comment in `query_map_untyped` — the gate is only
-        // needed to dedupe concurrent first-computation, not after the cache
-        // entry above is visible.
-        self.compute_gates.remove(&key);
-
-        crate::server::report_cache_stats::record_miss(&report_id);
+        drop(building);
 
         built
     }

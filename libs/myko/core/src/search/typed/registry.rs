@@ -25,6 +25,8 @@ pub trait DynSearchIndex: Send + Sync + 'static {
     fn insert_dyn(&self, item: &dyn AnyItem);
     fn remove_dyn(&self, id: &str);
     fn search_arc_str(&self, query: &str, opts: SearchOptions) -> Vec<Hit<Arc<str>>>;
+    /// Whether `item` by itself is a hit for `query`.
+    fn matches_dyn(&self, item: &dyn AnyItem, query: &str) -> bool;
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -108,6 +110,19 @@ where
             .collect()
     }
 
+    fn matches_dyn(&self, item: &dyn AnyItem, query: &str) -> bool {
+        let Some(item) = item.as_any().downcast_ref::<T>() else {
+            return false;
+        };
+        let mut alone = SearchIndex::<T>::new();
+        alone.insert(item);
+        let one = SearchOptions {
+            limit: 1,
+            ..SearchOptions::default()
+        };
+        !alone.search(query, one).is_empty()
+    }
+
     fn len(&self) -> usize {
         self.inner.read().map_or(0, |g| g.len())
     }
@@ -173,6 +188,15 @@ impl SearchRegistry {
             return Vec::new();
         };
         shim.search_arc_str(query, opts)
+    }
+
+    /// Whether `item` by itself is a hit for `query`. `false` for a type
+    /// with no index.
+    #[must_use]
+    pub fn matches(&self, item: &dyn AnyItem, query: &str) -> bool {
+        self.indexes
+            .get(item.entity_type())
+            .is_some_and(|shim| shim.matches_dyn(item, query))
     }
 
     /// Scoped access to a typed index. The closure receives a `&RwLock<

@@ -62,7 +62,7 @@ anyhow.workspace = true
 prost = "0.14"
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 # Demo entities belong to examples, not the published server runtime.
-myko = { workspace = true, features = ["demo"] }
+myko = { workspace = true, features = ["demo", "test-hooks"] }
 # Loopback integration test only — no TLS toolchain needed.
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 # The official MCP Rust SDK, driven as a real agent client in tests/mcp_oauth_rmcp.rs.

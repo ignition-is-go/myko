@@ -83,6 +83,7 @@ async fn authorization_time_is_not_serialization_or_socket_send_time()
             &diagnostics,
             Some(&auth),
             &subscription_auth,
+            &mut FrameNumbers::default(),
         )
         .await
     );

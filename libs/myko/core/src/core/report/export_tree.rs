@@ -14,13 +14,13 @@ use hyphae::{Cell, Definite, Materialize};
 use myko_macros::{myko_report, myko_report_output};
 use serde_json::Value;
 
-use crate::core::capability::{RegistryScoped, Replaying};
+use crate::core::capability::{HistoryReading as _, RegistryScoped, Replaying};
 // The BFS traversal + report handler are server-only (they pull in hyphae and
 // the store registry); their imports are gated alongside them below.
 use crate::{
     common::to_value::ToValue,
     item::{AnyItem, lookup_item_registration, validate_item_registrations},
-    query::{ReadAccess, readable_row},
+    query::{ReadAccess, readable_id},
     relationship::{Relation, iter_relations},
     request::RequestCacheScope,
     store::StoreRegistry,
@@ -254,7 +254,15 @@ pub fn walk_tree<S>(
 where
     S: std::hash::BuildHasher,
 {
-    traverse(root_type, root_id, registry, adjacency, None).unwrap_or_default()
+    let mut stored = |entity_type: &str, id: &Arc<str>| registry.get(entity_type)?.get_value(id);
+    traverse(
+        root_type,
+        root_id,
+        registry,
+        adjacency,
+        Rows::Any(&mut stored),
+    )
+    .unwrap_or_default()
 }
 
 /// Export the locally registered ownership tree, including the root.
@@ -277,6 +285,22 @@ pub fn export_tree_checked(
     registry: &StoreRegistry,
     read: &ReadAccess,
     required_types: &[&str],
+) -> anyhow::Result<Vec<ExportedEntity>> {
+    let mut read = read.clone();
+    // The row that is exported is the one that was judged, as the stores have
+    // it between steps.
+    export_rows_checked(root_type, root_id, registry, required_types, |name, id| {
+        readable_id(name, id, &mut read, registry)
+    })
+}
+
+/// [`export_tree_checked`] with the rows that `readable` gives of `registry`.
+fn export_rows_checked(
+    root_type: &str,
+    root_id: &str,
+    registry: &StoreRegistry,
+    required_types: &[&str],
+    mut readable: impl FnMut(&str, &Arc<str>) -> Option<Arc<dyn AnyItem>>,
 ) -> anyhow::Result<Vec<ExportedEntity>> {
     validate_item_registrations()?;
     let adjacency = build_adjacency_map();
@@ -303,21 +327,30 @@ pub fn export_tree_checked(
             "no export path from {root_type} to {name}"
         );
     }
-    traverse(root_type, root_id, registry, &adjacency, Some(read))
+    traverse(
+        root_type,
+        root_id,
+        registry,
+        &adjacency,
+        Rows::Checked(&mut readable),
+    )
 }
 
-fn checked_data(
-    entity: &dyn AnyItem,
-    name: &str,
-    id: &str,
-    registry: &StoreRegistry,
-    read: &ReadAccess,
-) -> anyhow::Result<Value> {
+type RowById<'a> = &'a mut dyn FnMut(&str, &Arc<str>) -> Option<Arc<dyn AnyItem>>;
+
+/// How a walk gets its rows.
+enum Rows<'a> {
+    /// A row that is missing or lossy is left out.
+    Any(RowById<'a>),
+    /// Such a row fails the walk.
+    Checked(RowById<'a>),
+}
+
+fn checked_data(entity: &dyn AnyItem, name: &str, id: &str) -> anyhow::Result<Value> {
     ensure!(
         entity.entity_type() == name && entity.id().as_ref() == id,
         "tree row identity mismatch for {name}"
     );
-    ensure!(readable_row(entity, read, registry), "tree row unavailable");
     let registration = lookup_item_registration(name).context("missing tree codec")?;
     let value = serde_json::to_value(entity).with_context(|| format!("cannot serialize {name}"))?;
     ensure!(
@@ -338,7 +371,7 @@ fn traverse<S: std::hash::BuildHasher>(
     root_id: &str,
     registry: &StoreRegistry,
     adjacency: &HashMap<&'static str, Vec<ChildRelation>, S>,
-    read: Option<&ReadAccess>,
+    rows: Rows<'_>,
 ) -> anyhow::Result<Vec<ExportedEntity>> {
     let mut result = Vec::new();
     let mut visited: HashSet<(Arc<str>, Arc<str>)> = HashSet::new();
@@ -353,19 +386,19 @@ fn traverse<S: std::hash::BuildHasher>(
     queue.push_back((root_type.clone(), root_id.clone()));
     visited.insert((root_type, root_id));
 
+    let (row, checked) = match rows {
+        Rows::Any(row) => (row, false),
+        Rows::Checked(row) => (row, true),
+    };
     while let Some((entity_type, entity_id)) = queue.pop_front() {
-        let Some(entity) = registry
-            .get(&entity_type)
-            .and_then(|store| store.get_value(&entity_id))
-        else {
-            ensure!(read.is_none(), "tree row unavailable");
+        let Some(entity) = row(&entity_type, &entity_id) else {
+            ensure!(!checked, "tree row unavailable");
             continue;
         };
-        let data = match read {
-            Some(access) => {
-                checked_data(entity.as_ref(), &entity_type, &entity_id, registry, access)?
-            }
-            None => entity.to_value(),
+        let data = if checked {
+            checked_data(entity.as_ref(), &entity_type, &entity_id)?
+        } else {
+            entity.to_value()
         };
         result.push(ExportedEntity {
             entity_type: entity_type.clone(),
@@ -406,7 +439,7 @@ fn traverse<S: std::hash::BuildHasher>(
                     // Extract child IDs directly from the parent entity
                     let ids = extract_ids(entity.as_any());
                     ensure!(
-                        read.is_none() || ids.is_some(),
+                        !checked || ids.is_some(),
                         "invalid ownership extractor for {entity_type}"
                     );
                     if let Some(ids) = ids {
@@ -470,16 +503,38 @@ impl ExportEntityTree {
         ctx: &crate::report::ReportContext,
         required_types: &[&str],
     ) -> anyhow::Result<Vec<ExportedEntity>> {
-        let registry = match &self.as_of {
-            Some(until) => ctx.replay_store(until).map_err(anyhow::Error::msg)?,
-            None => ctx.__registry().clone(),
+        let mut read = ctx.req.read_access();
+        let Some(until) = &self.as_of else {
+            let registry = ctx.__registry();
+            return export_tree_checked(
+                &self.root_type,
+                &self.root_id,
+                registry,
+                &read,
+                required_types,
+            );
         };
-        export_tree_checked(
+        let past = ctx.replay_store(until).map_err(anyhow::Error::msg)?;
+        // Rights are of now. Where a row sat at that time gives none.
+        let readable = |name: &str, id: &Arc<str>| {
+            let row = past.get(name)?.get_value(id)?;
+            let key = crate::server::HistoryEntityKey::new(name, id.clone());
+            let in_reach = !read.judges(name)
+                || ctx
+                    .__history_reader(key)
+                    .and_then(|(reader, _)| reader.in_reach(&mut read))
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "could not judge a row of the past");
+                        false
+                    });
+            in_reach.then_some(row)
+        };
+        export_rows_checked(
             &self.root_type,
             &self.root_id,
-            &registry,
-            &ctx.req.read_access(),
+            &past,
             required_types,
+            readable,
         )
     }
 }

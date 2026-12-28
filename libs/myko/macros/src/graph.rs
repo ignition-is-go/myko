@@ -598,7 +598,7 @@ fn graph_traversal_tokens(
                 std::sync::Arc<Self::Output>,
                 #krate::prelude::Definite,
             > {
-                use #krate::prelude::{GraphQuerying, MapExt, RegistryScoped};
+                use #krate::prelude::GraphQuerying;
                 let start = self.start.clone();
                 let direction = self.direction;
                 let max_depth = self.max_depth;
@@ -606,10 +606,7 @@ fn graph_traversal_tokens(
                 let max_edges = self.max_edges;
                 let include_edges = self.include_edges;
                 let scope = self.scope.clone();
-                ctx.__registry().clone()
-                    .get_or_create(<#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC)
-                    .diffs()
-                    .map(move |_| {
+                #krate::graph::live_traversal::<#edge_type>(ctx, move |ctx| {
                         let mut traversal = ctx
                             .traverse::<#edge_type>()
                             .start_from(start.clone())
@@ -628,11 +625,11 @@ fn graph_traversal_tokens(
                                 .and_then(|value| value.execute()),
                             None => traversal.execute(),
                         };
-                        std::sync::Arc::new(result.unwrap_or_else(|_| #krate::graph::TraversalResult {
+                        result.unwrap_or_else(|_| #krate::graph::TraversalResult {
                             truncated: true,
                             ..#krate::graph::TraversalResult::default()
-                        }))
-                    })
+                        })
+                })
             }
         }
 
@@ -659,7 +656,7 @@ fn graph_traversal_tokens(
                 std::sync::Arc<Self::Output>,
                 #krate::prelude::Definite,
             > {
-                use #krate::prelude::{GraphQuerying, MapExt, RegistryScoped};
+                use #krate::prelude::GraphQuerying;
                 let start = self.start.clone();
                 let direction = self.direction;
                 let max_depth = self.max_depth;
@@ -667,10 +664,7 @@ fn graph_traversal_tokens(
                 let max_edges = self.max_edges;
                 let include_edges = self.include_edges;
                 let scope = self.scope.clone();
-                ctx.__registry().clone()
-                    .get_or_create(<#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC)
-                    .diffs()
-                    .map(move |_| {
+                #krate::graph::live_traversal::<#edge_type>(ctx, move |ctx| {
                         let mut traversal = ctx
                             .traverse::<#edge_type>()
                             .start_to(start.clone())
@@ -689,11 +683,11 @@ fn graph_traversal_tokens(
                                 .and_then(|value| value.execute()),
                             None => traversal.execute(),
                         };
-                        std::sync::Arc::new(result.unwrap_or_else(|_| #krate::graph::TraversalResult {
+                        result.unwrap_or_else(|_| #krate::graph::TraversalResult {
                             truncated: true,
                             ..#krate::graph::TraversalResult::default()
-                        }))
-                    })
+                        })
+                })
             }
         }
 
@@ -1198,7 +1192,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 where
                     Self: Send + Sync + 'static,
                 {
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.__stored().get_or_create(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let id = std::sync::Arc::<str>::from(ctx.query.id.clone());
@@ -1269,7 +1263,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 {
                     let expected =
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::A as #krate::graph::EndpointSpec>::erase(&ctx.query.endpoint).ok()?;
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.__stored().get_or_create(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let mut ids = ctx.query.ids.iter().cloned()
@@ -1478,7 +1472,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 where
                     Self: Send + Sync + 'static,
                 {
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.__stored().get_or_create(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let id = std::sync::Arc::<str>::from(ctx.query.id.clone());
@@ -1549,7 +1543,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 {
                     let expected =
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::B as #krate::graph::EndpointSpec>::erase(&ctx.query.endpoint).ok()?;
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.__stored().get_or_create(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let mut ids = ctx.query.ids.iter().cloned()
@@ -1784,7 +1778,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 where
                     Self: Send + Sync + 'static,
                 {
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.__stored().get_or_create(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let id = std::sync::Arc::<str>::from(ctx.query.id.clone());
@@ -1869,7 +1863,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::A as #krate::graph::EndpointSpec>::erase(&ctx.query.a).ok()?;
                     let b =
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::B as #krate::graph::EndpointSpec>::erase(&ctx.query.b).ok()?;
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.__stored().get_or_create(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let mut ids = ctx.query.ids.iter().cloned()

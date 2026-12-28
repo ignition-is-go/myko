@@ -1,6 +1,7 @@
 //! Connection-local permissions for active and queued subscription output.
 use myko::{
     query::{ReadAccess, ReadPartition},
+    relationship::AccessTree,
     server::SubscriptionEpoch,
     wire::{MykoMessage, QueryError, ReportError, ViewError},
 };
@@ -24,14 +25,34 @@ struct Subscription {
     bound: Option<ReadPartition>,
     /// The caller's row access as of `revision`.
     current: Option<ReadPartition>,
+    /// The policy revision that `current` was last read at.
+    read_at: u64,
     epoch: SubscriptionEpoch,
+    /// How many responses of the binding in force went to the client.
+    delivered: u64,
+    /// A response of the binding in force was dropped, so the client lacks
+    /// what it said, or can be from while the caller read less. Nothing more
+    /// of this binding goes out, and it is built
+    /// again also when the rights are back to what they were.
+    missed: bool,
 }
 impl Subscription {
-    fn check(&mut self, auth: &AuthSession) -> Result<(), AuthError> {
+    /// Start the next binding. How many responses of the one before went out
+    /// comes back with it.
+    fn rebind(&mut self) -> (SubscriptionEpoch, u64) {
+        self.bound = self.current;
+        self.epoch = self.epoch.next();
+        self.missed = false;
+        (self.epoch, std::mem::take(&mut self.delivered))
+    }
+    /// Resolve the rights of the policy in force. `false` when the policy
+    /// moved in every try. That denies nothing. The next look decides, and it
+    /// comes, since the revision is not the one that was looked at before.
+    fn check(&mut self, auth: &AuthSession) -> Result<bool, AuthError> {
         for _ in 0..3 {
             let revision = auth.policy_revision();
             if self.revision == Some(revision) {
-                return Ok(());
+                return Ok(true);
             }
             let decision = auth.authorize(AuthorizationRequest::Execute {
                 kind: self.kind,
@@ -43,11 +64,19 @@ impl Subscription {
                 continue;
             }
             decision?;
+            // The answer of a caller that reads every row has no gate, so its
+            // partition does not tell of a policy in between under which the
+            // caller read less. A frame can be from then.
+            self.missed |= self.current.is_none()
+                && current.is_none()
+                && revision.abs_diff(self.read_at) > 1
+                && AccessTree::registered().protects_anything();
+            self.read_at = revision;
             self.revision = Some(revision);
             self.current = current;
-            return Ok(());
+            return Ok(true);
         }
-        Err(AuthError::Unavailable)
+        Ok(false)
     }
     fn tombstone(&mut self) {
         self.active = false;
@@ -102,6 +131,7 @@ impl SubscriptionAuthorization {
                 && existing.operation == operation
                 && existing.arguments == *arguments;
         }
+        let read_at = auth.policy_revision();
         let bound = ReadAccess::of(Some(auth)).partition();
         subscriptions.insert(
             tx.into(),
@@ -114,7 +144,10 @@ impl SubscriptionAuthorization {
                 revision: None,
                 bound,
                 current: bound,
+                read_at,
                 epoch: SubscriptionEpoch::default(),
+                delivered: 0,
+                missed: false,
             },
         );
         true
@@ -150,28 +183,41 @@ impl SubscriptionAuthorization {
             if !subscription.active {
                 continue;
             }
-            if let Err(error) = subscription.check(auth) {
-                subscription.tombstone();
-                let _ = self.cancel.send(tx.clone());
-                rechecked.errors.push(subscription.error(tx, error));
-                continue;
+            match subscription.check(auth) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    subscription.tombstone();
+                    let _ = self.cancel.send(tx.clone());
+                    rechecked.errors.push(subscription.error(tx, error));
+                    continue;
+                }
             }
-            if subscription.current == subscription.bound {
+            if subscription.current == subscription.bound && !subscription.missed {
                 continue;
             }
             let Some(request) = subscription.request.clone() else {
                 continue;
             };
-            subscription.bound = subscription.current;
-            subscription.epoch = subscription.epoch.next();
+            let (epoch, delivered) = subscription.rebind();
             rechecked.rebinds.push(Rebind {
                 tx: tx.clone(),
-                epoch: subscription.epoch,
+                epoch,
+                delivered,
                 request,
             });
         }
         drop(subscriptions);
         rechecked
+    }
+    /// Start the next binding of `tx`, for a caller that builds it again for
+    /// another reason than its rights. `None` when `tx` is not followed here.
+    pub fn next_binding(&self, tx: &str) -> Option<(SubscriptionEpoch, u64)> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(tx)
+            .map(Subscription::rebind)
     }
     /// Runs immediately before network delivery, including queued/sampled output.
     /// Denials replace the first response with a typed error; later output drops.
@@ -218,8 +264,18 @@ impl SubscriptionAuthorization {
             return Delivery::Drop;
         }
         let delivery = match subscription.check(auth) {
-            Ok(()) if subscription.current != subscription.bound => Delivery::Drop,
-            Ok(()) => Delivery::Allow,
+            Ok(settled)
+                if !settled
+                    || subscription.missed
+                    || subscription.current != subscription.bound =>
+            {
+                subscription.missed = true;
+                Delivery::Drop
+            }
+            Ok(_) => {
+                subscription.delivered = subscription.delivered.saturating_add(1);
+                Delivery::Allow
+            }
             Err(error) => {
                 subscription.tombstone();
                 let _ = self.cancel.send(tx.into());
@@ -240,6 +296,9 @@ pub struct Rechecked {
 pub struct Rebind {
     pub tx: Arc<str>,
     pub epoch: SubscriptionEpoch,
+    /// How many responses of the binding before went to the client. The new
+    /// binding sends only what differs when that is all of them.
+    pub delivered: u64,
     pub request: MykoMessage,
 }
 

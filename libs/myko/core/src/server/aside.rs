@@ -19,6 +19,7 @@ pub fn set_step_aside(how: StepAside) {
 
 /// Runs `work`, which can wait for a disk. It must hold no lock.
 pub fn aside<T>(work: impl FnOnce() -> T) -> T {
+    crate::store::transactions::AccessGate::assert_not_held("wait for a disk");
     let Some(step_aside) = STEP_ASIDE.get() else {
         return work();
     };

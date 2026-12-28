@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use myko_entry::{Part, PublicKey, Root};
-use myko_node::{Onward, Walk};
+use myko_node::{Onward, Serving, Walk};
 
 use super::{LinkId, Origin, Out, Setting, pace::Pace};
 use crate::{
@@ -46,13 +46,44 @@ pub(super) struct Pending {
     pub since_enough: Option<u64>,
 }
 
-/// What this node gives a peer without being asked for each.
+/// An ask of a walk that this node is not done with: one that it works on, or a
+/// run that goes on without being asked for each reply.
 pub(super) struct Run {
-    /// What it answers next.
-    pub on: Onward,
+    pub turn: Turn,
+    pub to: Replies,
+}
+
+/// Where the replies to an ask go.
+#[derive(Clone, Copy)]
+pub(super) struct Replies {
+    pub root: Root,
+    /// Whether the peer takes more than one reply.
+    pub is_run: bool,
+    /// The channel of the replies. The first one takes another when it is long.
     pub channel: Channel,
+    pub is_first: bool,
+    /// The channel that the ask came on.
+    pub came: Channel,
     /// How many bytes the reply may have.
     pub space: usize,
+}
+
+/// What the next turn of a [`Run`] is for.
+pub(super) enum Turn {
+    /// To go on with a reply that was begun.
+    Reply(Serving),
+    /// To begin the next one, once the peer took enough of those before it.
+    Next(Box<Onward>),
+}
+
+impl Run {
+    /// The bytes of an ask that are held for a reply that is worked on.
+    fn held(&self) -> usize {
+        match &self.turn {
+            Turn::Reply(serving) => serving.held(),
+            Turn::Next(_) => 0,
+        }
+    }
 }
 
 /// Where an ask is among what this node sent.
@@ -206,8 +237,8 @@ pub(super) struct Open {
     pub last: Option<Root>,
     /// When it was last answered something, or when it came.
     pub served: u64,
-    /// The runs it is given, by the number of the ask, and the one that had
-    /// the last turn.
+    /// What it asked and is not answered to its end, by the number of the ask,
+    /// and the one that had the last turn.
     pub runs: BTreeMap<u64, Run>,
     pub ran: Option<u64>,
     pub pace: Pace,
@@ -309,6 +340,16 @@ impl Open {
             .filter(|other| *other != channel)
             .filter_map(|other| self.partial.of(other).as_ref())
             .fold(0, |sum, partial| sum.saturating_add(partial.size()))
+    }
+
+    /// Whether an ask that it sent on `channel` may be heard. While those that
+    /// this node works on are long, the next one waits at the driver, and it
+    /// takes no more than one of them besides. One on [`Channel::First`] waits
+    /// for those alone that came there, since it must wait for no other.
+    pub(super) fn takes(&self, channel: Channel, most: usize) -> bool {
+        let is_before = |run: &&Run| channel != Channel::First || run.to.came == Channel::First;
+        let held = self.runs.values().filter(is_before).map(Run::held);
+        held.fold(0, usize::saturating_add) <= most
     }
 
     /// Takes an ask off the list. `None` when it was answered before, or
@@ -686,7 +727,7 @@ impl Link {
             for (id, run) in std::mem::take(&mut open.runs) {
                 let outcome = Outcome::Later(0);
                 let frame = Frame::Answer { id, outcome }.encode();
-                self.put(run.channel, kind, frame, Sent::Answer(id));
+                self.put(run.to.channel, kind, frame, Sent::Answer(id));
             }
         }
         true
@@ -801,23 +842,24 @@ impl Link {
         answers.saturating_add(runs)
     }
 
-    /// The run whose turn it is, among those whose channel has less than
-    /// `ahead` bytes that the driver did not take. None while the peer has not
-    /// taken what went before, as [`Pace`] has it.
+    /// The ask whose turn it is: one with a reply that is worked on, or one whose
+    /// channel has less than `ahead` bytes that the driver did not take. Of those
+    /// none while the peer has not taken what went before, as [`Pace`] has it.
     pub(super) fn next_run(&self, ahead: usize, most: u64) -> Option<u64> {
         let Stage::Open(open) = &self.stage else {
             return None;
         };
         let whole = self.whole_bytes();
-        let has_room = |run: &Run| {
-            let next = run.space.saturating_add(OVERHEAD);
-            open.pace.has_room(most, next, whole)
+        let is_ready = |run: &Run| {
+            let next = run.to.space.saturating_add(OVERHEAD);
+            // NOTE(ts): room is looked for before a reply is begun. One more
+            // than that is made anyhow.
+            matches!(run.turn, Turn::Reply(_))
+                || self.lanes.of(run.to.channel).waiting() < ahead
+                    && open.pace.has_room(most, next, whole)
         };
-        let mut ready = open
-            .runs
-            .iter()
-            .filter(|(_, run)| self.lanes.of(run.channel).waiting() < ahead && has_room(run))
-            .map(|(id, _)| *id);
+        let ready = open.runs.iter().filter(|(_, run)| is_ready(run));
+        let mut ready = ready.map(|(id, _)| *id);
         let first = ready.clone().next();
         ready.find(|id| Some(*id) > open.ran).or(first)
     }

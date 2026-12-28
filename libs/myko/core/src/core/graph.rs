@@ -760,6 +760,15 @@ where
     let query: crate::query::QueryRequest<Q> =
         crate::common::downcast::downcast_request(any_ref, "graph related window payload")?;
     let endpoint = endpoint(&query.query).map_err(|error| error.to_string())?;
+    if request
+        .read_access()
+        .filtering(T::Entity::ENTITY_NAME_STATIC)
+        .is_some()
+    {
+        // This page follows the edges and judges no row. So the page of a
+        // restricted caller is taken from the whole answer, which is judged.
+        return Ok(None);
+    }
     let query_context = std::sync::Arc::new(crate::query::QueryContext { req: request });
     let related = crate::query::QueryBuildContext::new(query_context, registry, Some(server))
         .graph_related_at::<E, T>(positions.0, &endpoint, positions.1)?;
@@ -789,6 +798,15 @@ where
     let query: crate::query::QueryRequest<Q> =
         crate::common::downcast::downcast_request(any_ref, "graph neighbor window payload")?;
     let endpoint = endpoint(&query.query).map_err(|error| error.to_string())?;
+    if request
+        .read_access()
+        .filtering(T::Entity::ENTITY_NAME_STATIC)
+        .is_some()
+    {
+        // This page follows the edges and judges no row. So the page of a
+        // restricted caller is taken from the whole answer, which is judged.
+        return Ok(None);
+    }
     let query_context = std::sync::Arc::new(crate::query::QueryContext { req: request });
     let neighbors = crate::query::QueryBuildContext::new(query_context, registry, Some(server))
         .graph_neighbors_at::<E, T>(&endpoint)?;
@@ -1138,6 +1156,25 @@ fn apply_related_edge_diff<E, F>(
     }
 }
 
+/// Runs `write` while no other callback of the same watch runs, and lets the
+/// next one in before anything that `write` wrote is delivered.
+///
+/// The delivery can want the lock on another thread and wait for it: a batch
+/// that closes hands a wave of many cells to a pool, and callbacks of this
+/// watch can be among them, also for a write that another thread made. What
+/// two callbacks write is still delivered in the order in which they ran,
+/// since the output keeps the order of its rows from when they are stored.
+///
+/// Reentrant, as a new subscription calls back at once on this thread.
+fn in_turn<T>(dispatch: &parking_lot::ReentrantMutex<()>, write: impl FnOnce() -> T) -> T {
+    let turn = dispatch.lock();
+    hyphae::batch(move || {
+        let written = write();
+        drop(turn);
+        written
+    })
+}
+
 fn install_related_target_subscription(
     state: &Arc<Mutex<RelatedEntityWatchState>>,
     dispatch: &Arc<parking_lot::ReentrantMutex<()>>,
@@ -1154,36 +1191,32 @@ fn install_related_target_subscription(
     let output_for_target = output;
     let target_for_callback = target_id.clone();
     let guard = cell.subscribe(move |signal| {
-        let _dispatch_guard = dispatch_for_target.lock();
         let Signal::Value(value) = signal else {
             return;
         };
-        let Some(state) = state_weak.upgrade() else {
+        let (Some(state), Some(output)) = (state_weak.upgrade(), output_for_target.upgrade())
+        else {
             return;
         };
-        let is_current = {
-            let state = state
+        in_turn(&dispatch_for_target, || {
+            let is_current = state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .targets
                 .get(&target_for_callback)
-                .is_some_and(|target| target.generation == generation)
-        };
-        if !is_current {
-            return;
-        }
-        let Some(output) = output_for_target.upgrade() else {
-            return;
-        };
-        match value.as_ref() {
-            Some(item) => {
-                output.insert(target_for_callback.clone(), item.clone());
+                .is_some_and(|target| target.generation == generation);
+            if !is_current {
+                return;
             }
-            None => {
-                output.remove(&target_for_callback);
+            match value.as_ref() {
+                Some(item) => {
+                    output.insert(target_for_callback.clone(), item.clone());
+                }
+                None => {
+                    output.remove(&target_for_callback);
+                }
             }
-        }
+        });
     });
 
     let mut guard = Some(guard);
@@ -1207,10 +1240,21 @@ fn collect_bulk_target_actions(
     removals: &mut Vec<Arc<str>>,
 ) {
     match diff {
-        // Bulk installation hydrates the referenced IDs directly after the
-        // subscription is live. Scanning the entire store here made dense
-        // graph views pay for every unrelated entity before doing that work.
-        hyphae::MapDiff::Initial { .. } => {}
+        // The first one comes before the guard is held. Bulk installation
+        // hydrates the referenced IDs directly after the subscription is
+        // live. Scanning the entire store here made dense graph views pay for
+        // every unrelated entity before doing that work.
+        hyphae::MapDiff::Initial { .. } if state.bulk_target_guard.is_none() => {}
+        // A later one replaces all rows of the store.
+        hyphae::MapDiff::Initial { entries } => {
+            let mut gone = state.targets.keys().cloned().collect::<HashSet<_>>();
+            for (key, value) in entries {
+                if gone.remove(key) {
+                    upserts.push((key.clone(), value.clone()));
+                }
+            }
+            removals.extend(gone);
+        }
         hyphae::MapDiff::Insert { key, value }
         | hyphae::MapDiff::Update {
             key,
@@ -1234,30 +1278,23 @@ fn collect_bulk_target_actions(
     }
 }
 
+/// Call it [`in_turn`].
 fn apply_related_output_actions(
     output: &hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>>,
     removals: Vec<Arc<str>>,
     upserts: Vec<(Arc<str>, Arc<dyn AnyItem>)>,
 ) {
-    let action_count = removals.len().saturating_add(upserts.len());
-    let apply = || {
-        if let [key] = removals.as_slice() {
-            output.remove(key);
-        } else if !removals.is_empty() {
-            output.remove_many(removals);
+    if let [key] = removals.as_slice() {
+        output.remove(key);
+    } else if !removals.is_empty() {
+        output.remove_many(removals);
+    }
+    if upserts.len() == 1 {
+        if let Some((key, value)) = upserts.into_iter().next() {
+            output.insert(key, value);
         }
-        if upserts.len() == 1 {
-            if let Some((key, value)) = upserts.into_iter().next() {
-                output.insert(key, value);
-            }
-        } else if !upserts.is_empty() {
-            output.insert_many(upserts);
-        }
-    };
-    if action_count == 1 {
-        apply();
-    } else {
-        hyphae::batch(apply);
+    } else if !upserts.is_empty() {
+        output.insert_many(upserts);
     }
 }
 
@@ -1274,26 +1311,24 @@ fn install_bulk_target_subscription(
     };
     let output_for_diffs = output_for_hydration.downgrade();
     let guard = store.subscribe_diffs(move |diff| {
-        let _dispatch_guard = dispatch_for_store.lock();
-        let Some(state) = state_weak.upgrade() else {
+        let (Some(state), Some(output)) = (state_weak.upgrade(), output_for_diffs.upgrade()) else {
             return;
         };
-        let (upserts, removals) = {
-            let state = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.bulk_targets {
-                return;
-            }
-            let mut upserts = Vec::new();
-            let mut removals = Vec::new();
-            collect_bulk_target_actions(diff, &state, &mut upserts, &mut removals);
-            (upserts, removals)
-        };
-        let Some(output) = output_for_diffs.upgrade() else {
-            return;
-        };
-        apply_related_output_actions(&output, removals, upserts);
+        in_turn(&dispatch_for_store, || {
+            let (upserts, removals) = {
+                let state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.bulk_targets {
+                    return;
+                }
+                let mut upserts = Vec::new();
+                let mut removals = Vec::new();
+                collect_bulk_target_actions(diff, &state, &mut upserts, &mut removals);
+                (upserts, removals)
+            };
+            apply_related_output_actions(&output, removals, upserts);
+        });
     });
 
     let mut guard = Some(guard);
@@ -1308,13 +1343,15 @@ fn install_bulk_target_subscription(
             Vec::new()
         }
     };
-    let entries = target_ids
-        .into_iter()
-        .filter_map(|target_id| store.get_value(&target_id).map(|value| (target_id, value)))
-        .collect::<Vec<_>>();
-    if !entries.is_empty() {
-        output_for_hydration.insert_many(entries);
+    let mut entries = Vec::new();
+    let mut gone = Vec::new();
+    for target_id in target_ids {
+        match store.get_value(&target_id) {
+            Some(value) => entries.push((target_id, value)),
+            None => gone.push(target_id),
+        }
     }
+    apply_related_output_actions(&output_for_hydration, gone, entries);
     drop(guard);
 }
 
@@ -1351,11 +1388,10 @@ where
     let store_for_edges = target_store.clone();
     let dispatch_for_edges = dispatch;
     let edge_guard = edges.subscribe_diffs(move |diff| {
-        let _dispatch_guard = dispatch_for_edges.lock();
         let Some(output) = output_for_edges.upgrade() else {
             return;
         };
-        let retired = hyphae::batch(|| {
+        let retired = in_turn(&dispatch_for_edges, || {
             let mut retired = Vec::new();
             let mut added = Vec::new();
             let mut bulk_guards = Vec::new();
@@ -1412,8 +1448,7 @@ where
                     );
                 }
             }
-            drop(bulk_guards);
-            retired
+            (retired, bulk_guards)
         });
         drop(retired);
     });
@@ -2857,11 +2892,13 @@ impl GraphIndex {
                     && let Some(existing_id) = existing_ids
                         .conflicting_id_ignoring(candidate.id().as_ref(), ignored_pair_ids)
                 {
-                    bail!(
-                        "{} pair is already occupied by edge {}",
-                        registration.edge_type,
-                        existing_id
+                    // Whoever writes may not be allowed to read that edge.
+                    tracing::debug!(
+                        edge_type = registration.edge_type,
+                        %existing_id,
+                        "refused an edge whose pair is occupied"
                     );
+                    bail!("{} pair is already occupied", registration.edge_type);
                 }
             }
             Ok(())
@@ -2934,6 +2971,26 @@ impl GraphIndex {
         beside: &Beside,
     ) -> Result<()> {
         self.preflight_ignoring(old, new, mode, &HashSet::new(), beside)
+    }
+
+    /// The refusal to delete `endpoint` while `edge_id` joins it. It does not
+    /// name the edge, since whoever deletes may not be allowed to read it.
+    fn still_joined(
+        endpoint: &EntityRef,
+        edge_type: &str,
+        edge_id: &str,
+        position: EndPosition,
+    ) -> anyhow::Error {
+        tracing::debug!(
+            edge_type,
+            edge_id,
+            "refused to delete an endpoint of an edge"
+        );
+        anyhow::anyhow!(
+            "cannot delete {}:{}; a {edge_type} edge is incident at {position:?}",
+            endpoint.entity_type,
+            endpoint.id,
+        )
     }
 
     /// Validate reservations that conflict only within one not-yet-reduced batch.
@@ -3313,14 +3370,12 @@ impl GraphIndex {
         // Both roles are looked at before the cascade is returned. For a
         // self-loop, Restrict must win over Cascade regardless of role.
         if let Some(edge) = incident.iter().find(|edge| edge.restricts) {
-            bail!(
-                "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                endpoint.entity_type,
-                endpoint.id,
+            return Err(Self::still_joined(
+                endpoint,
                 edge.edge_type,
-                edge.id,
-                edge.position
-            );
+                &edge.id,
+                edge.position,
+            ));
         }
         let cascade: HashSet<_> = incident
             .into_iter()
@@ -3557,15 +3612,15 @@ impl GraphIndex {
             select(self, &current)
         };
         let snapshots = hyphae::Cell::new(Arc::new(initial));
-        let dispatch = Arc::new(parking_lot::ReentrantMutex::new(()));
 
         let snapshots_weak = snapshots.downgrade();
         let graph_weak = Arc::downgrade(self);
         let selection_for_diffs = selection.clone();
         let select_for_diffs = select.clone();
-        let dispatch_for_diffs = dispatch.clone();
+        // The writer of the edge holds the authority, in its open batch. So
+        // the snapshots are taken and set in one order, here and where the
+        // window moves.
         let callback: Arc<GraphWatchCallback> = Arc::new(move |diff| {
-            let _dispatch_guard = dispatch_for_diffs.lock();
             let Some(graph) = graph_weak.upgrade() else {
                 return;
             };
@@ -3594,55 +3649,32 @@ impl GraphIndex {
 
         let snapshots_weak = snapshots.downgrade();
         let graph_weak = Arc::downgrade(self);
-        let dispatch_for_window = dispatch.clone();
-        let selection_for_window = selection.clone();
-        let select_for_window = select.clone();
-        let set_window = move |next: Option<crate::wire::QueryWindow>| {
-            let _dispatch_guard = dispatch_for_window.lock();
-            let Some(graph) = graph_weak.upgrade() else {
+        let move_to = Arc::new(move |next: GraphWindowSelection| {
+            let (Some(graph), Some(snapshots)) = (graph_weak.upgrade(), snapshots_weak.upgrade())
+            else {
                 return;
             };
-            let next_snapshot = {
-                let _authority = graph.lock_authority();
-                let mut current = selection_for_window
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let next = GraphWindowSelection::Offset(next);
-                if *current == next {
-                    return;
-                }
-                *current = next;
-                select_for_window(&graph, &current)
-            };
-            if let Some(snapshots) = snapshots_weak.upgrade() {
-                snapshots.set(Arc::new(next_snapshot));
-            }
-        };
-
-        let snapshots_weak = snapshots.downgrade();
-        let graph_weak = Arc::downgrade(self);
-        let set_cursor_window = move |next: crate::wire::QueryCursorWindow| {
-            if next.validate().is_err() {
-                return;
-            }
-            let _dispatch_guard = dispatch.lock();
-            let Some(graph) = graph_weak.upgrade() else {
-                return;
-            };
-            let next_snapshot = {
-                let _authority = graph.lock_authority();
+            let authority = graph.lock_authority();
+            hyphae::batch(|| {
                 let mut current = selection
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let next = GraphWindowSelection::Cursor(next);
-                if *current == next {
-                    return;
+                if *current != next {
+                    *current = next;
+                    snapshots.set(Arc::new(select(&graph, &current)));
                 }
-                *current = next;
-                select(&graph, &current)
-            };
-            if let Some(snapshots) = snapshots_weak.upgrade() {
-                snapshots.set(Arc::new(next_snapshot));
+                drop(current);
+                // Before the batch closes: a subscriber can write an edge.
+                drop(authority);
+            });
+        });
+        let move_cursor_to = Arc::clone(&move_to);
+        let set_window = move |next: Option<crate::wire::QueryWindow>| {
+            move_to(GraphWindowSelection::Offset(next));
+        };
+        let set_cursor_window = move |next: crate::wire::QueryCursorWindow| {
+            if next.validate().is_ok() {
+                move_cursor_to(GraphWindowSelection::Cursor(next));
             }
         };
 
@@ -4674,6 +4706,34 @@ pub struct TraversalResult {
 
 crate::register_typegen_type!(Direction, TraversalPath, TraversalResult);
 
+/// What `walk` finds, now and after each change of the edges `E`. For a
+/// caller that does not see every edge also after each change that can move
+/// an edge or a node into or out of its reach.
+#[doc(hidden)]
+pub fn live_traversal<E: GraphEdge>(
+    ctx: crate::report::ReportContext,
+    walk: impl Fn(&crate::report::ReportContext) -> TraversalResult + Send + Sync + 'static,
+) -> hyphae::Cell<Arc<TraversalResult>, hyphae::CellImmutable> {
+    use crate::core::capability::{RegistryScoped as _, RequestScoped as _};
+    use hyphae::{MapExt as _, Materialize as _};
+
+    let registry = ctx.__registry().clone();
+    let edges = registry.get_or_create(E::ENTITY_NAME_STATIC);
+    let read = ctx.__request().read_access();
+    match crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, &read, &registry) {
+        None => edges
+            .diffs()
+            .map(move |_| Arc::new(walk(&ctx)))
+            .materialize(),
+        Some(gate) => crate::report::live_answer(
+            &registry,
+            Some(edges.as_ref()),
+            gate.judged_types(),
+            move || walk(&ctx),
+        ),
+    }
+}
+
 impl TraversalResult {
     #[must_use]
     pub fn contains(&self, node: &EntityRef) -> bool {
@@ -5113,22 +5173,25 @@ where
             .context("application has no graph registrations")
     }
 
-    fn materialize(&self, ids: Vec<Arc<str>>) -> Vec<Arc<E>> {
-        let Some(store) = self.context.registry.get(E::ENTITY_NAME_STATIC) else {
-            return Vec::new();
-        };
-        ids.into_iter()
-            .filter_map(|id| store.get_value(&id))
-            .filter_map(|item| crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery"))
+    fn materialize(&self, ids: &[Arc<str>]) -> Vec<Arc<E>> {
+        ids.iter()
+            .filter_map(|id| self.materialize_one(id))
             .collect()
     }
 
+    /// The row of edge `id`. For a restricted caller it is the row that was
+    /// judged visible, and not one read at another moment.
     fn materialize_one(&self, id: &Arc<str>) -> Option<Arc<E>> {
-        self.context
-            .registry
-            .get(E::ENTITY_NAME_STATIC)
-            .and_then(|store| store.get_value(id))
-            .and_then(|item| crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery"))
+        let item = self.gate.as_ref().map_or_else(
+            || {
+                self.context
+                    .registry
+                    .get(E::ENTITY_NAME_STATIC)
+                    .and_then(|store| store.get_value(id))
+            },
+            |gate| gate.stored(id),
+        )?;
+        crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery")
     }
 
     /// Edge IDs at endpoint A without loading or downcasting edge items.
@@ -5163,7 +5226,7 @@ where
         &self,
         value: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.from_ids(value)?))
+        Ok(self.materialize(&self.from_ids(value)?))
     }
 
     /// Qualified-address spelling for [`Self::from`].
@@ -5179,7 +5242,7 @@ where
         &self,
         value: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.to_ids(value)?))
+        Ok(self.materialize(&self.to_ids(value)?))
     }
 
     /// Edge IDs at endpoint B without loading or downcasting edge items.
@@ -5223,7 +5286,7 @@ where
         a: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
         b: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.between_ids(a, b)?))
+        Ok(self.materialize(&self.between_ids(a, b)?))
     }
 
     /// Exact A/B edge IDs without loading or downcasting edge items.
@@ -5309,7 +5372,7 @@ where
         a: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
         b: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.between_ids_in_scope(scope, a, b)?))
+        Ok(self.materialize(&self.between_ids_in_scope(scope, a, b)?))
     }
 
     /// Exact scoped A/B edge IDs without loading or downcasting edge items.
@@ -5562,7 +5625,7 @@ where
         ids.extend(graph.edge_ids_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint));
         ids.sort();
         ids.dedup();
-        Ok(self.materialize(self.visible(ids)))
+        Ok(self.materialize(&self.visible(ids)))
     }
 
     /// Reactive undirected-style lookup across both endpoint positions.
@@ -7150,6 +7213,17 @@ mod tests {
 
         assert!(context.del(&edges[0]).is_ok());
         assert_eq!(view.snapshot().len(), neighbors.len().saturating_sub(2));
+
+        // A store can lose all its rows in one change, which names none.
+        article_store.apply_diff_owned(hyphae::MapDiff::Initial {
+            entries: vec![(neighbors[2].id(), Arc::new(neighbors[2].clone()))],
+        });
+        let left: Vec<_> = view.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(left, [neighbors[2].id()]);
+        article_store.apply_diff_owned(hyphae::MapDiff::Initial {
+            entries: Vec::new(),
+        });
+        assert!(view.snapshot().is_empty());
     }
 
     #[test]

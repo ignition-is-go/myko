@@ -866,3 +866,49 @@ fn a_host_grant_returns_once_it_is_stored_and_fails_when_it_is_not() -> TestResu
     }
     Ok(())
 }
+
+/// Runs in a process of its own: a delivery that is stuck is stuck for the
+/// whole process.
+#[test]
+fn a_grant_reaches_a_subscriber_that_grants() -> TestResult {
+    const ALONE: &str = "MYKO_GRANT_LOCK_TEST";
+    if std::env::var_os(ALONE).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "a_grant_reaches_a_subscriber_that_grants"])
+            .env(ALONE, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let began = std::time::Instant::now();
+        while child.try_wait()?.is_none() && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Does nothing to one that ended.
+        drop(child.kill());
+        assert!(
+            child.wait()?.success(),
+            "the second grant waits for the first"
+        );
+        return Ok(());
+    }
+    let f = fixture()?;
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    let (permissions, all) = (f.permissions.clone(), read_write());
+    let _guard = f
+        .context
+        .registry
+        .get_or_create("PermissionGrant")
+        .subscribe_diffs(move |diff| {
+            if !matches!(diff, hyphae::MapDiff::Initial { .. })
+                && armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let granted =
+                    permissions.set_grant_as_host(&row("n2"), &user("maker"), &all, REASON);
+                assert!(granted.is_ok());
+            }
+        });
+    grant_host(&f, "n1", &user("maker"), &read_write())?;
+    assert!(can_create(&f, "maker", "n1"));
+    assert!(can_create(&f, "maker", "n2"));
+    Ok(())
+}

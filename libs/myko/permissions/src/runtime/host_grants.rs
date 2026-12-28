@@ -165,7 +165,19 @@ impl Permissions {
                 wanted.push(scope.clone());
             }
         }
-        let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        let gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        super::exclusively(gate, || {
+            self.set_host_grant_gated(resource, subject, &wanted, reason)
+        })
+    }
+
+    fn set_host_grant_gated(
+        &self,
+        resource: &PermissionResource,
+        subject: &HostGrantSubject,
+        wanted: &[String],
+        reason: &str,
+    ) -> PermissionResult<PermissionChangeResult> {
         // Each conflict means another writer committed, so retrying always makes progress.
         loop {
             self.refresh_locked()?;
@@ -188,7 +200,7 @@ impl Permissions {
                         && grant.allow.iter().collect::<BTreeSet<_>>()
                             != wanted.iter().collect::<BTreeSet<_>>()
                     {
-                        grant.allow.clone_from(&wanted);
+                        wanted.clone_into(&mut grant.allow);
                     }
                 }
                 (None, false) => {
@@ -199,7 +211,7 @@ impl Permissions {
                         authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
                         resource: resource.clone(),
                         subject: resolved.subject,
-                        allow: wanted.clone(),
+                        allow: wanted.to_vec(),
                     });
                 }
             }

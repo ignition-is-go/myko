@@ -579,12 +579,31 @@ impl Net {
         Ok(true)
     }
 
+    /// Gives a turn to each hub that is not done with an ask. Answers whether
+    /// there was one.
+    pub fn work_on(&mut self) -> Outcome<bool> {
+        let mut has_worked = false;
+        for at in 0..self.seats.len() {
+            let mine = self
+                .wires
+                .iter()
+                .filter(|(_, wire)| wire.ends.contains(&at));
+            let links: Vec<_> = mine.map(|(link, _)| *link).collect();
+            let hub = self.seat(at)?.hub.as_ref();
+            if hub.is_some_and(|hub| links.iter().any(|link| hub.goes_on(*link))) {
+                self.release(at)?;
+                has_worked = true;
+            }
+        }
+        Ok(has_worked)
+    }
+
     /// Delivers until nothing is on its way. Fails when that never happens.
     pub fn settle(&mut self) -> Outcome<u64> {
         let mut steps = 0_u64;
         loop {
             let ready = self.ready();
-            if ready.is_empty() {
+            if ready.is_empty() && !self.work_on()? {
                 return Ok(steps);
             }
             for (link, end) in ready {

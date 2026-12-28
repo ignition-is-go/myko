@@ -3,6 +3,7 @@
 pub mod cell;
 mod context;
 mod filter;
+mod one_shot;
 mod readable;
 mod readable_edges;
 mod registration;
@@ -14,14 +15,15 @@ pub use source::{EntityQuerySourceRegistration, has_entity_source, registered_en
 // Re-export all public types
 pub use crate::server::{EntityHistory, HistoryEvent};
 pub use cell::{FilteredCellMap, WindowedQuerySnapshot, WindowedQuerySource};
-pub use context::{QueryBuildContext, QueryContext};
+pub use context::{QueryBuildContext, QueryContext, QueryStores};
 pub use filter::{
     BelongsToRoute, CanonicalFilter, CompoundFkExtractor, CompoundKey, ContainsFilter, EqFilter,
     EqualityKeys, Filter, Filterable, ID_ROUTE_FIELD_NAMES, IdFilter, IndexKey, IndexKeysExtractor,
     KeyExtractor, KeyFilter, LiveFilterQuery, NumericFilter, QueryRoute, StringFilter,
     Unfilterable, in_matches, serde_index_key,
 };
-pub use readable::{ReadAccess, ReadPartition, readable, readable_row};
+pub(crate) use one_shot::built_now;
+pub use readable::{ReadAccess, ReadPartition, readable, readable_id, readable_now};
 pub use readable_edges::EdgeGate;
 pub use registration::{
     QueryCellFactory, QueryFactory, QueryParseFn, QueryRegistration, QueryRuntimeMetrics,

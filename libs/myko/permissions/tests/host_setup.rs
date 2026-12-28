@@ -601,6 +601,71 @@ async fn provider_builder_defaults_to_scoped_access_and_preserves_explicit_fallb
     Ok(())
 }
 
+/// A built-in operation that is told which type to read is administration when
+/// that type is a permission record, whatever the application policy allows.
+#[tokio::test]
+async fn an_application_policy_does_not_open_the_permission_records_by_argument() -> TestResult {
+    use myko::{
+        item::Eventable,
+        query::{EntityHistory, QueryIdStatic},
+        report::{ExportEntityTree, ReportIdStatic},
+        search::EntitySearch,
+    };
+    let policy = Permissions::from_entities(CredentialScopeMode::LocalGrants);
+    let access = policy.administration_authorizer(Arc::new(AllowApplication));
+    let person = live_session(signed_in_identity("person", "person@example.test"), access).await?;
+    let may_read = |entity_type: &str| -> TestResult<[Result<(), AuthError>; 3]> {
+        let asked = |kind, operation: &str, arguments: &serde_json::Value| {
+            person.authorize(AuthorizationRequest::Execute {
+                kind,
+                operation,
+                arguments,
+            })
+        };
+        Ok([
+            asked(
+                OperationKind::Query,
+                EntityHistory::query_id_static().as_ref(),
+                &serde_json::to_value(EntityHistory {
+                    item_type: entity_type.into(),
+                    item_id: "x".into(),
+                })?,
+            ),
+            asked(
+                OperationKind::Report,
+                EntitySearch::report_id_static(),
+                &serde_json::to_value(EntitySearch {
+                    entity_type: entity_type.into(),
+                    query: "x".into(),
+                    limit: 1,
+                })?,
+            ),
+            asked(
+                OperationKind::Report,
+                ExportEntityTree::report_id_static(),
+                &serde_json::to_value(ExportEntityTree {
+                    root_type: entity_type.into(),
+                    root_id: "x".into(),
+                    as_of: None,
+                })?,
+            ),
+        ])
+    };
+    for record in [
+        PermissionAuthority::ENTITY_NAME_STATIC,
+        PermissionGrant::ENTITY_NAME_STATIC,
+        PermissionPrincipal::ENTITY_NAME_STATIC,
+    ] {
+        assert_eq!(
+            may_read(record)?,
+            [Err(AuthError::Forbidden); 3],
+            "{record}"
+        );
+    }
+    assert_eq!(may_read("ApplicationThing")?, [Ok(()); 3]);
+    Ok(())
+}
+
 /// An entity-backed policy with one owner and a live `GetPermissionStructure`
 /// cell computed for that owner.
 struct LiveStructure {

@@ -141,6 +141,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal, JournalError, Note, NoteEdit};
 pub use run::Onward;
+pub use source::{Serving, Slice};
 
 use self::facts::Labels;
 use super::Node;
@@ -536,6 +537,9 @@ type Places = BTreeSet<(ChainId, Sequence, EntryId)>;
 pub(super) struct Walks {
     wants: BTreeMap<Root, BTreeSet<Part>>,
     held: BTreeMap<Root, BTreeMap<Part, Extent>>,
+    /// Another number each time that something is held for another part. An
+    /// answer that is worked out in between counts them.
+    turn: u64,
     /// The chains that a node on the owner's list gave an entry of. This
     /// node may not be shown what names the signer of one, and a header there
     /// can hide a change all the same.
