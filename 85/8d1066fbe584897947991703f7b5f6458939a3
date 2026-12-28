@@ -1,0 +1,19 @@
+¶ditem©dbodyy±## What happens
+
+`CellMap::size()` in hyphae 4.1.0 can tell an older count after a newer one. It starts with the number of stored rows. Its subscription then replays the length cell, which counts delivered rows. When rows are stored and not delivered yet, a subscriber sees for example 2, 0, 2. A count report built on it sends the wrong number to clients for a moment.
+
+## Evidence
+
+- Measured on a bare `CellMap`, without myko code.
+- `main` uses hyphae 4.1.0 (`Cargo.lock` at 3a8b76e8a).
+- That this explains the count reports that briefly sent 0 in our model runs is inferred.
+
+The final value is right. The fault is the wrong value in between.
+
+## Fix
+
+The fault is in hyphae, so the fix belongs there: the start value and the replay must come from the same source. This issue tracks the update in myko.
+
+## Done when
+
+A myko test opens a count report while rows are stored and not delivered, and never receives a lower count than was true.gcreatedx2026-12-28T20:00:27.323245ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 9412f87b231a4236a82782337c5e0cb1flabelsÅcbughprioritybP2iprojectIdx de9416570df4447d8687b0103b13ae27etitlexDhyphae 4.1.0: CellMap::size() tells an older count after a newer onejchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.323364Zbtxx$954e9691-14c4-4c53-a22a-51ad71c0fb2ahsourceIdgmalcolm
