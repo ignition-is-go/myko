@@ -635,9 +635,10 @@ fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
         }
     });
     std::thread::scope(|scope| {
-        // A step of the partition alone, so that the shared rows stay idle.
+        // As who opens an answer there delivers what others wrote: in a batch
+        // of the partition alone, so that the shared rows stay idle.
         scope.spawn(|| {
-            partition.registry.step(["RpNote"], || {
+            partition.in_domain(Domain::current).batch(|| {
                 let busy: Arc<dyn AnyItem> = Arc::new(note("busy", 1));
                 drop(notes.insert(busy.id(), busy));
             });
@@ -648,12 +649,14 @@ fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
         let behind = held.contains_key(&Arc::from("a"));
         assert!(behind, "the change was delivered");
         assert_eq!(asked(&partition, &reader), ["b"]);
+        ctx.set(&note("b", 1)).expect("note");
         go.send(()).expect("go");
-        assert_eq!(at.recv_timeout(SOON).expect("the answer"), ["b"]);
+        let within = at.recv_timeout(SOON).expect("the answer");
+        assert!(within.is_empty(), "{within:?}");
     });
     ctx.settle();
-    assert!(!held.contains_key(&Arc::from("a")));
-    assert_eq!(asked(&partition, &reader), ["b"]);
+    assert!(held.snapshot().is_empty());
+    assert!(asked(&partition, &reader).is_empty());
 }
 
 /// A shared change is handed to a partition, which has not come to it yet and
