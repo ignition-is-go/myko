@@ -358,6 +358,65 @@ fn an_undo_that_takes_a_persons_row_off_its_only_list_is_refused() {
     holds(&mut world, &["QCase:c@a", "QCase:d@a", "QPart:p@a"]);
 }
 
+/// Nobody can say before the write where a route leads, so nothing refuses it.
+#[test]
+fn an_edge_waits_while_a_shared_row_moves_its_end_away() {
+    let mut world = world("route");
+    let owned_in = |room: &str| QOwner {
+        room: room.into(),
+        ..owner("o")
+    };
+    world.set("carol", "o", "", owned_in("a")).unwrap();
+    world.set("bob", "x", "a", boxed("x", "a")).unwrap();
+    let mark = QMark {
+        id: "m".into(),
+        owner_id: "o".into(),
+        n: 0,
+    };
+    let seal = QSeal {
+        id: "s".into(),
+        room_id: "a".into(),
+        from_id: "m".into(),
+        to_id: "x".into(),
+    };
+    world.set("bob", "m", "", mark).unwrap();
+    world.set("bob", "s", "a", seal).unwrap();
+    let is_in = |room: &str| match room {
+        "a" => vec!["QBox:x@a", "QMark:m@a", "QOwner:o@root", "QSeal:s@a"],
+        _ => vec!["QBox:x@a", "QMark:m@b", "QOwner:o@root"],
+    };
+    holds(&mut world, &is_in("a"));
+    world.set("carol", "to", "", owned_in("b")).unwrap();
+    assert_eq!(rows(&world), is_in("b"));
+    world.set("carol", "back", "", owned_in("a")).unwrap();
+    assert_eq!(rows(&world), is_in("a"));
+    world.set("carol", "again", "", owned_in("b")).unwrap();
+    holds(&mut world, &is_in("b"));
+    world.undo("carol", "u", &["again"]).unwrap();
+    holds(&mut world, &is_in("a"));
+}
+
+/// The leaf was left without its box, so a start takes it and the twig.
+#[test]
+fn a_row_does_not_come_back_under_one_that_goes_at_the_next_start() {
+    let mut world = world("above");
+    world.set("carol", "o", "", owner("o")).unwrap();
+    let leaf = leaf("l", "a", "gone");
+    world.set("bob", "l", "a", leaf).unwrap();
+    let twig = QTwig {
+        id: "t".into(),
+        room_id: "a".into(),
+        leaf_id: "l".into(),
+        owner_id: "o".into(),
+        n: 0,
+    };
+    world.set("bob", "t", "a", twig.clone()).unwrap();
+    world.del("alice", "d", "a", twig).unwrap();
+    refused(world.undo("alice", "u", &["d"]), &["QBox:gone"]);
+    world.restart().unwrap();
+    assert_eq!(rows(&world), ["QOwner:o@root"]);
+}
+
 /// Bob took the part off the list before alice deleted it.
 #[test]
 fn a_row_does_not_come_back_that_no_list_has() {

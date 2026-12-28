@@ -986,6 +986,13 @@ impl RelationshipManager {
             .collect()
     }
 
+    /// The rows that `row` belongs to.
+    pub(crate) fn belongs_to(&self, row: &dyn AnyItem) -> Vec<EntityRef> {
+        let links = self.belongs_to_by_local.get(row.entity_type());
+        let links = links.into_iter().flatten();
+        links.flat_map(|link| link.names(row.as_any())).collect()
+    }
+
     /// What `ensure_for` made `row` for, when it has the id that it gives.
     pub(crate) fn ensured_for(&self, row: &dyn AnyItem) -> Option<Vec<EntityRef>> {
         let lookups = self.ensure_for_by_dependency.values().flatten();

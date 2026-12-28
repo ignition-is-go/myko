@@ -13,7 +13,7 @@
 //! them, and asked again of every row found, until nothing is added. The
 //! journal then says who wrote each row that goes.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -130,6 +130,26 @@ impl<'a> Planned<'a> {
                 })
             },
         )
+    }
+
+    /// The first of `above`, and of what those belong to, that is nowhere.
+    fn missing_above(&self, mut above: Vec<EntityRef>) -> Option<EntityRef> {
+        let relations = self.live.server().relations();
+        let mut seen = HashSet::new();
+        while let Some(named) = above.pop() {
+            if !self.has(&named, None) {
+                return Some(named);
+            }
+            let key = key_of(&named);
+            let row = self.changes.get(&key).map_or_else(
+                || self.live.anywhere(&named.entity_type, &named.id),
+                |change| change.after.clone(),
+            );
+            if let Some(row) = row.filter(|_| seen.insert(key)) {
+                above.extend(relations.belongs_to(row.as_ref()));
+            }
+        }
+        None
     }
 
     /// Whether an owner lists `row` when the reversal is done, as a start
@@ -386,6 +406,12 @@ impl Closure {
                 .filter(|(named, _)| !stays(named, None))
                 .filter(|(named, _)| takes(named) || !did_name(named))
                 .collect::<Vec<_>>();
+            // A start removes what is under a row that it removes.
+            if missing.is_empty() {
+                let mut above = relations.belongs_to(row.as_ref());
+                above.retain(|named| !did_name(named));
+                missing.extend(planned.missing_above(above).map(|named| (named, false)));
+            }
             for (edge, _) in planned
                 .edges
                 .iter()

@@ -50,7 +50,7 @@ An undo never forces. A refusal changes nothing and names one row.
 | `undo would change a newer dependent Type:id` | A row of another partition belongs to a row that goes. | A deletion does not look in another partition and leaves the row. The next start removes it, because what it belongs to is nowhere. |
 | `Type:id endpoint A does not exist: Type:id, which the undo would move away` | It moves a row to another partition, and an edge that it neither moves nor removes needs the row where it is. | The edge would have no end. |
 | `undo would leave Type:id in the list of no owner` | It takes a row that a person wrote out of a list, moves it away from its owner, or brings it back, and no owner beside it lists the row. | The next start removes a row of an owned type that no list has. |
-| `undo has a missing dependency Type:id` | A row that it brings back belongs to a row, was ensured for one, or is an edge at one, and that row is not there at the end. | A start would remove it, or set the edge aside. |
+| `undo has a missing dependency Type:id` | A row that it brings back belongs to a row, was ensured for one, or is an edge at one, and that row is not there at the end. The same when a row further up is not there, however old that is. | A start would remove it, or set the edge aside. |
 | `undo has a missing reference Type:id` | A row that it brings back refers to a row that is not there at the end, and did not refer to it before the undo, or the undo removes that row. | The reference would hang. |
 | `Type:id cannot be restored: partition P is not open` | A row that it brings back lives in a partition that is closed. | Nothing could show or store it. |
 
