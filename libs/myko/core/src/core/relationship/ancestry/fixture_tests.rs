@@ -1,7 +1,7 @@
 //! Row content derived from declared relations: Project is securable, Scene
 //! belongs to it, Source is shared through the `ProjectSource` join, Machine
 //! has no securable ancestor.
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::arithmetic_side_effects)]
 
 use std::sync::Arc;
 

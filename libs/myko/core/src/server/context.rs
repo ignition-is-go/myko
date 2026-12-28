@@ -5295,7 +5295,7 @@ impl MykoServerContext {
         let lock = gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let built = build();
+        let graph = build();
         drop(lock);
         if let dashmap::Entry::Occupied(at) = self.compute_gates.entry(key.to_owned()) {
             // While nobody can come to it.
@@ -5304,7 +5304,7 @@ impl MykoServerContext {
                 at.remove();
             }
         }
-        built
+        graph
     }
 
     /// Fast-path lookup shared by the query and view untyped-map caches:

@@ -1,4 +1,9 @@
-#![allow(clippy::expect_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::similar_names
+)]
 
 use std::{sync::Arc, time::Duration};
 
@@ -106,7 +111,7 @@ fn kept(registry: &Arc<StoreRegistry>) -> usize {
         .filter_map(std::sync::Weak::upgrade)
         .collect();
     let [reader] = readers.as_slice() else {
-        unreachable!("one reader");
+        panic!("one reader");
     };
     lock(&reader.verdicts).by_id.len()
 }

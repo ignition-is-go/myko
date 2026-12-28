@@ -8,7 +8,10 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::significant_drop_tightening,
+    clippy::type_complexity
 )]
 
 mod row_rights_model;
@@ -453,7 +456,7 @@ fn asked_late(n: u32) {
             }
         };
         let (_server, ctx) = world();
-        let grants: Grants = [("VrTeam", "mine".to_owned())].into_iter().collect();
+        let grants = Grants::from([("VrTeam", "mine".to_owned())]);
         let held = ask(&context(&ctx, "r", &grants), 0);
         Domain::root().flush();
         let has_a = |open: &Open| (open.now)().iter().any(|line| is_about("a", line));
@@ -504,7 +507,7 @@ fn an_open_answer_that_is_behind_is_given_to_nobody_else() {
 fn an_open_answer_is_shared_while_nothing_is_on_its_way() {
     let _alone = alone();
     let (_server, ctx) = world();
-    let grants: Grants = [("VrTeam", "mine".to_owned())].into_iter().collect();
+    let grants = Grants::from([("VrTeam", "mine".to_owned())]);
     let reader = context(&ctx, "r", &grants);
     let open = || reader.query_map_untyped(AlSame { n: 0 });
     BUILT.store(0, Ordering::SeqCst);
@@ -527,7 +530,7 @@ fn an_open_answer_is_shared_while_nothing_is_on_its_way() {
 fn answers_to_the_same_question_are_built_one_after_the_other() {
     let _alone = alone();
     let (_server, ctx) = world();
-    let grants: Grants = [("VrTeam", "mine".to_owned())].into_iter().collect();
+    let grants = Grants::from([("VrTeam", "mine".to_owned())]);
     let ask = || context(&ctx, "r", &grants).query_map(AlSlow {});
     let limit = Duration::from_secs(20);
     let began = |n: usize, limit| {

@@ -571,9 +571,9 @@ fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
     let notes = partition.registry.get_or_create("RpNote");
     let _busy = notes.subscribe_diffs(move |diff| {
         if matches!(diff, MapDiff::Insert { key, .. } if &**key == "busy") {
-            let wait = wait.lock().expect("wait");
             let _ = reached.send(Vec::new());
-            let _ = wait.recv_timeout(std::time::Duration::from_secs(60));
+            let limit = std::time::Duration::from_secs(60);
+            let _ = wait.lock().expect("wait").recv_timeout(limit);
             let _ = reached.send(asked(&inside, &who));
         }
     });
