@@ -487,7 +487,7 @@ fn rebuilt(server: &Server) {
     assert!(until(is_well), "the room was not built again");
 }
 
-/// Stops one write of a tally or a piece before it has its place, or whoever
+/// Stops one write of a row in a room before it has its place, or whoever
 /// asks where a sample is to go.
 struct Gate {
     /// The row is of this type and names this tag. With a `*` at the end it is
@@ -523,7 +523,8 @@ fn pass(names: impl Fn((&str, &str)) -> bool) {
 
 fn names_tag(row: &Arc<dyn AnyItem>, tag: &str) -> bool {
     let named = row.to_value();
-    let named = named["tagId"].as_str().unwrap();
+    // A sheet names none, so it goes by its own name.
+    let named = named["tagId"].as_str().or(named["id"].as_str()).unwrap();
     tag.strip_suffix('*')
         .map_or(named == tag, |start| named.starts_with(start))
 }
@@ -540,7 +541,7 @@ fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
 myko::inventory::submit! {
     MutationValidatorRegistration {
         validate_reversal_deletes: false,
-        entity_types: &["Piece", "Tally"],
+        entity_types: &["Binder", "Piece", "Sheet", "Tally"],
         validate: pass_gate,
     }
 }
@@ -1048,6 +1049,210 @@ fn a_binder_that_moves_while_its_sheet_goes_is_in_one_room() {
         assert_eq!(shown(server, "q"), ["binder"], "round {round}");
     }
     run.ends_with(&[]);
+}
+
+// A removal that has lost its reason by the time it is made.
+
+/// `removes` sets off a removal, and that stops before it has its place. A
+/// command writes just then, and the removal goes on.
+///
+/// A write to the room that is stopped is answered once the room goes on.
+fn writes_before_the_removal(
+    (stopped, resume): (mpsc::Receiver<()>, mpsc::Sender<()>),
+    removes: impl FnOnce() + Send,
+    writes: impl FnOnce() + Send,
+) {
+    std::thread::scope(|scope| {
+        let removing = scope.spawn(removes);
+        stopped.recv_timeout(LIMIT).unwrap();
+        let (tell, told) = mpsc::channel();
+        let writing = scope.spawn(move || {
+            writes();
+            tell.send(()).unwrap();
+        });
+        let _ = told.recv_timeout(Duration::from_millis(300));
+        resume.send(()).unwrap();
+        writing.join().unwrap();
+        removing.join().unwrap();
+    });
+}
+
+fn two_rooms(name: &str) -> Run {
+    let run = Run::new(name);
+    for name in ["r", "q"] {
+        run.server.set(&room(name)).unwrap();
+    }
+    run.server.set(&tag("stays")).unwrap();
+    run
+}
+
+/// The rooms `r` and `q` show this, and so they do after a start.
+fn both_end_with(run: Run, r: &[&str], q: &[&str]) {
+    assert_eq!(shown(&run.server, "r"), r, "r before a start");
+    assert_eq!(shown(&run.server, "q"), q, "q before a start");
+    let run = run.restart();
+    assert_eq!(shown(&run.server, "q"), q, "q after a start");
+    run.ends_with(r);
+}
+
+fn in_q(piece: Piece) -> Piece {
+    Piece {
+        room: "q".into(),
+        ..piece
+    }
+}
+
+#[test]
+fn a_row_that_got_another_parent_and_room_stays_when_its_old_parent_goes() {
+    let run = two_rooms("stale-cascade");
+    let server = &run.server;
+    server.set(&tag("cascades")).unwrap();
+    server.set(&piece("moved", "cascades")).unwrap();
+    server.set(&piece("other", "cascades")).unwrap();
+    server.settle();
+    writes_before_the_removal(
+        stops("Piece", "cascades"),
+        || server.del(&tag("cascades")).unwrap(),
+        || server.set(&in_q(piece("moved", "stays"))).unwrap(),
+    );
+    both_end_with(run, &[], &["moved"]);
+}
+
+#[test]
+fn a_row_that_got_another_parent_in_its_room_stays_when_its_old_parent_goes() {
+    let run = two_rooms("stale-same-room");
+    let server = &run.server;
+    server.set(&tag("same-room")).unwrap();
+    server.set(&piece("kept", "same-room")).unwrap();
+    server.settle();
+    writes_before_the_removal(
+        stops("Piece", "same-room"),
+        || server.del(&tag("same-room")).unwrap(),
+        || server.set(&piece("kept", "stays")).unwrap(),
+    );
+    both_end_with(run, &["kept"], &[]);
+}
+
+#[test]
+fn a_row_that_got_a_parent_and_another_room_stays_when_its_old_room_is_checked() {
+    let run = two_rooms("stale-check");
+    let server = &run.server;
+    server.set(&piece("moved", "unmade")).unwrap();
+    server.set(&page("page")).unwrap();
+    server.settle();
+    writes_before_the_removal(
+        stops("Piece", "unmade"),
+        || crash(server),
+        || server.set(&in_q(piece("moved", "stays"))).unwrap(),
+    );
+    rebuilt(server);
+    both_end_with(run, &["page"], &["moved"]);
+}
+
+/// The row is not written. The parent that it always named is made.
+#[test]
+fn a_row_whose_parent_is_made_while_its_room_is_checked_stays() {
+    let run = two_rooms("made-while-checked");
+    let server = &run.server;
+    server.set(&piece("early", "made-late")).unwrap();
+    server.settle();
+    writes_before_the_removal(
+        stops("Piece", "made-late"),
+        || crash(server),
+        || server.set(&tag("made-late")).unwrap(),
+    );
+    rebuilt(server);
+    both_end_with(run, &["early"], &[]);
+}
+
+/// Nothing is stopped here, so the race falls as it does. Every repair that was
+/// answered is there.
+#[test]
+fn rows_that_are_repaired_and_moved_while_their_rebuilt_room_is_checked_stay() {
+    for round in 0..rounds(3) {
+        let run = two_rooms(&format!("stale-many-{round}"));
+        let server = &run.server;
+        let orphans = (0..400).map(|number| arc(piece(&format!("p{number:03}"), "never")));
+        server.set_batch_any(orphans).unwrap();
+        server.settle();
+        crash(server);
+        let mut answered = Vec::new();
+        for number in 0..400 {
+            let id = format!("p{number:03}");
+            if server.set(&in_q(piece(&id, "stays"))).is_ok() {
+                answered.push(id);
+            }
+        }
+        rebuilt(server);
+        let answered: Vec<&str> = answered.iter().map(String::as_str).collect();
+        both_end_with(run, &[], &answered);
+    }
+}
+
+/// The binder stays, so its sheet does.
+#[test]
+fn what_belongs_to_a_row_that_stays_is_not_removed() {
+    let run = two_rooms("stale-owner");
+    let server = &run.server;
+    server.set(&tag("binds")).unwrap();
+    server.set(&sheet("sheet")).unwrap();
+    server.set(&binder("binder", "binds", &["sheet"])).unwrap();
+    server.settle();
+    let moved = Binder {
+        room: "q".into(),
+        ..binder("binder", "stays", &["sheet"])
+    };
+    writes_before_the_removal(
+        stops("Binder", "binds"),
+        || server.del(&tag("binds")).unwrap(),
+        || server.set(&moved).unwrap(),
+    );
+    both_end_with(run, &["sheet"], &["binder"]);
+}
+
+/// The same with rows that wait, which are removed together with what belongs
+/// to them.
+#[test]
+fn what_belongs_to_a_row_that_leaves_an_opening_room_is_not_removed() {
+    let run = two_rooms("stale-owner-waits");
+    let server = &run.server;
+    server.set(&tag("waits")).unwrap();
+    server.set(&sheet("sheet")).unwrap();
+    server.set(&binder("binder", "waits", &["sheet"])).unwrap();
+    server.del(&room("r")).unwrap();
+    closes_for_good();
+    server.del(&tag("waits")).unwrap();
+    let moved = Binder {
+        room: "q".into(),
+        ..binder("binder", "stays", &["sheet"])
+    };
+    writes_before_the_removal(
+        stops("Binder", "waits"),
+        || server.set(&room("r")).unwrap(),
+        || server.set(&moved).unwrap(),
+    );
+    both_end_with(run, &["sheet"], &["binder"]);
+}
+
+/// A sheet is about to go with its binder. Another binder takes it on its list.
+#[test]
+fn a_row_that_got_another_owner_stays_when_its_old_owner_goes() {
+    let run = two_rooms("stale-list");
+    let server = &run.server;
+    server.set(&tag("lists")).unwrap();
+    server.set(&sheet("passed-on")).unwrap();
+    server.set(&binder("old", "lists", &["passed-on"])).unwrap();
+    server.settle();
+    let new = Binder {
+        room: "q".into(),
+        ..binder("new", "stays", &["passed-on"])
+    };
+    writes_before_the_removal(
+        stops("Sheet", "passed-on"),
+        || server.del(&tag("lists")).unwrap(),
+        || server.set(&new).unwrap(),
+    );
+    both_end_with(run, &["passed-on"], &["new"]);
 }
 
 // A room that crashed.

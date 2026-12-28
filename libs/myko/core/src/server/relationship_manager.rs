@@ -110,6 +110,7 @@ use crate::{
     },
     wire::MEventType,
 };
+pub(super) use orphans::{Going, RowName, row_name};
 
 type EnsureForReservation = (&'static str, Vec<Arc<str>>);
 
@@ -760,7 +761,7 @@ impl RelationshipManager {
                 children.len(),
                 parent_id
             );
-            Self::publish_del_cascade_batch(ctx, &children)?;
+            Self::publish_del_cascade_batch(ctx, &children, super::Origin::Cascade)?;
         }
 
         Ok(())
@@ -803,7 +804,7 @@ impl RelationshipManager {
                 children.len(),
                 parent_ids.len()
             );
-            Self::publish_del_cascade_batch(ctx, &children)?;
+            Self::publish_del_cascade_batch(ctx, &children, super::Origin::Cascade)?;
         }
 
         Ok(())
@@ -918,7 +919,7 @@ impl RelationshipManager {
                 lookup.foreign_type,
                 children.len()
             );
-            Self::publish_del_cascade_batch(ctx, &children)?;
+            Self::publish_del_cascade_batch(ctx, &children, super::Origin::OwnerGone)?;
         }
 
         Ok(())
@@ -969,7 +970,7 @@ impl RelationshipManager {
                 children.len(),
                 items.len()
             );
-            Self::publish_del_cascade_batch(ctx, &children)?;
+            Self::publish_del_cascade_batch(ctx, &children, super::Origin::OwnerGone)?;
         }
 
         Ok(())
@@ -1250,7 +1251,7 @@ impl RelationshipManager {
                 dep_ids.len(),
                 item_type
             );
-            Self::publish_del_cascade_batch(ctx, &orphaned)?;
+            Self::publish_del_cascade_batch(ctx, &orphaned, super::Origin::Cascade)?;
         }
 
         Ok(())
@@ -1524,6 +1525,7 @@ impl RelationshipManager {
         ctx: &MykoServerContext,
         entity_type: &str,
         id: &str,
+        origin: super::Origin,
     ) -> Result<(), PersistError> {
         // Get the entity from the store
         let id_arc: Arc<str> = id.into();
@@ -1532,7 +1534,7 @@ impl RelationshipManager {
                 "RelationshipManager: publish_del_cascade {} {} - entity found, deleting",
                 entity_type, id
             );
-            ctx.del_dyn_with_origin(&super::context::CASCADE, item, super::Origin::Cascade)?;
+            ctx.del_dyn_with_origin(&super::context::CASCADE, item, origin)?;
         } else {
             trace!(
                 "RelationshipManager: publish_del_cascade {} {} - entity NOT found in store",
@@ -1546,12 +1548,13 @@ impl RelationshipManager {
     fn publish_del_cascade_batch(
         ctx: &MykoServerContext,
         items: &[Arc<dyn AnyItem>],
+        origin: super::Origin,
     ) -> Result<(), PersistError> {
         if items.is_empty() {
             return Ok(());
         }
 
-        ctx.batch_del_dyn_with_origin(&super::context::CASCADE, items, super::Origin::Cascade)
+        ctx.batch_del_dyn_with_origin(&super::context::CASCADE, items, origin)
     }
 }
 

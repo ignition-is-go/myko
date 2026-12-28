@@ -143,6 +143,24 @@ impl Whereabouts {
         Some(self.places.get(entity_type)?.get(id)?.value().clone())
     }
 
+    /// The row as its newest write left it.
+    pub(super) fn newest(&self, entity_type: &'static str, id: &Arc<str>) -> Option<Item> {
+        let named = self.place_of(entity_type, id)?;
+        let row = (entity_type, Arc::clone(id));
+        self.shelves.get(&named)?.lock().rows.get(&row).cloned()
+    }
+
+    /// Every row of `entity_type`, wherever it is.
+    pub(super) fn of_type(&self, entity_type: &str) -> Vec<Item> {
+        let Some((entity_type, places)) = self.places.get_key_value(entity_type) else {
+            return Vec::new();
+        };
+        let ids: Vec<_> = places.iter().map(|place| Arc::clone(place.key())).collect();
+        ids.iter()
+            .filter_map(|id| self.newest(entity_type, id))
+            .collect()
+    }
+
     /// Drop the shelf of `named` when nothing is on it, so that partitions
     /// that come and go leave nothing behind.
     pub(super) fn forget_empty(&self, named: &Named) {

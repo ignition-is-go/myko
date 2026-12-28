@@ -33,6 +33,7 @@ use super::{
         SubscriptionWatch,
     },
     persister::{CheckedPersistError, PersistError, PersistHealth, PersisterRouter, RevisionGuard},
+    relationship_manager::{Going, RowName, row_name},
 };
 
 /// The writer of the server context's own public write methods: whoever
@@ -84,8 +85,12 @@ pub enum Origin {
     /// client event ingested over the WebSocket). Cascades and produces.
     Local,
     /// A structural relationship product — a consequence of another mutation
-    /// that must itself enforce relationships transitively.
+    /// that must itself enforce relationships transitively. A removal of this
+    /// origin is made only while the row names something that is not there.
     Cascade,
+    /// As `Cascade`, for the removal of a row whose owner went. It is made also
+    /// while no owner that is there has the row on its list.
+    OwnerGone,
     /// An in-place relationship bookkeeping update, such as removing a deleted
     /// child ID from an `owns_many` parent. It must not start another structural
     /// cascade, or the fixup can feed back into the relation that produced it.
@@ -143,7 +148,7 @@ impl Origin {
     /// a cascade-deleted child cannot resurrect its already-removed parent.
     const fn should_cascade(self, _change: MEventType) -> bool {
         match self {
-            Self::Local | Self::Cascade | Self::Admitted | Self::Logged => true,
+            Self::Local | Self::Cascade | Self::OwnerGone | Self::Admitted | Self::Logged => true,
             Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Peer => false,
         }
     }
@@ -229,16 +234,24 @@ enum SeenContent {
 struct SeenTransitions(HashMap<TransitionIdentity, SeenContent>);
 
 impl SeenTransitions {
-    fn insert(&mut self, item: &Arc<dyn AnyItem>, change: MEventType) -> bool {
-        let identity = TransitionIdentity {
+    fn identity(item: &Arc<dyn AnyItem>, change: MEventType) -> TransitionIdentity {
+        TransitionIdentity {
             entity_type: item.entity_type(),
             id: item.id(),
             operation: match change {
                 MEventType::SET => 1,
                 MEventType::DEL => 2,
             },
-        };
-        match self.0.entry(identity) {
+        }
+    }
+
+    /// The transition was not made, so it can be asked for again.
+    fn forget(&mut self, item: &Arc<dyn AnyItem>, change: MEventType) {
+        self.0.remove(&Self::identity(item, change));
+    }
+
+    fn insert(&mut self, item: &Arc<dyn AnyItem>, change: MEventType) -> bool {
+        match self.0.entry(Self::identity(item, change)) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(SeenContent::First(item.clone()));
                 true
@@ -277,7 +290,17 @@ enum PendingMutationKind {
         upserts: Vec<Arc<dyn AnyItem>>,
         deletes: Vec<Arc<dyn AnyItem>>,
         expected_graph_generation: Option<u64>,
+        /// The rows whose removal a rule asked for, when a rewriter made
+        /// this out of it.
+        asked: Vec<Arc<dyn AnyItem>>,
     },
+}
+
+/// Who says, while the rows are held, which of a replacement are written.
+enum Keeps<'a, 'b> {
+    Peer(&'a mut ShowsPeerRow<'b>),
+    /// A rule asked for the removal of these rows.
+    Asked(&'a [Arc<dyn AnyItem>]),
 }
 
 struct PendingMutation {
@@ -2587,6 +2610,7 @@ impl MykoServerContext {
         origin: Origin,
         requested_mode: EdgeApplyMode,
         expected_graph_generation: Option<u64>,
+        asked: Vec<Arc<dyn AnyItem>>,
     ) -> Result<(), PersistError> {
         let Some(first) = upserts.first().or_else(|| deletes.first()).cloned() else {
             return Ok(());
@@ -2680,6 +2704,7 @@ impl MykoServerContext {
                         upserts,
                         deletes,
                         expected_graph_generation,
+                        asked,
                     },
                     origin,
                     mode,
@@ -3297,9 +3322,11 @@ impl MykoServerContext {
     /// applying it cannot fail and its events are in admission order.
     /// `before` gives each row's value as of this admission.
     ///
-    /// `queue` is called with the origin to apply it with, while the rows are
-    /// held. It puts the write where it waits, so that two writes of a row are
-    /// applied in the order of their events. It calls nothing else.
+    /// `queue` is called with the rows and the origin to apply it with, while the
+    /// rows are held. A removal that has lost its reason is left out, and with no
+    /// row left nothing is queued. It puts the write where it waits, so that two
+    /// writes of a row are applied in the order of their events. It calls
+    /// nothing else.
     pub(crate) fn admit(
         &self,
         items: &[Arc<dyn AnyItem>],
@@ -3307,7 +3334,7 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
         before: impl Fn(&Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>>,
-        queue: impl FnOnce(Origin),
+        queue: impl FnOnce(Vec<Arc<dyn AnyItem>>, Origin),
     ) -> Result<(), PersistError> {
         if origin.should_prepare()
             && matches!(mode, EdgeApplyMode::Authoritative | EdgeApplyMode::Import)
@@ -3334,55 +3361,78 @@ impl MykoServerContext {
             };
             self.validate_plan_over(upserts, deletes, Some(&before))?;
         }
-        let handed = if origin.should_persist() {
+        let mut handed = if origin.should_persist() {
             self.make_first(items.iter().map(|item| (item, change)))
         } else {
             Vec::new()
         };
         let held = self.hold_rows(items.iter());
+        let mut items = items.to_vec();
+        let stays = self.lost_their_reason(&items, change, origin);
+        if !stays.is_empty() {
+            handed.retain(|made| !stays.contains(&row_name(&made.item)));
+            items.retain(|item| !stays.contains(&row_name(item)));
+            if items.is_empty() {
+                return Ok(());
+            }
+        }
         if origin.should_persist() {
             self.hand_over_first(handed, &before)?;
-            for item in items {
+            for item in &items {
                 if !self.hands_over_first(item.entity_type()) {
                     self.persist_mutation(item, change, before(item).as_ref())?;
                 }
             }
         }
         let admitted = match origin {
-            Origin::Local | Origin::Cascade => Origin::Admitted,
+            Origin::Local | Origin::Cascade | Origin::OwnerGone => Origin::Admitted,
             other => other,
         };
-        for item in items {
+        for item in &items {
             self.placed_here(item, change, true);
         }
-        queue(admitted);
+        queue(items, admitted);
         drop(held);
         Ok(())
     }
 
     /// [`admit`](Self::admit) for the removal of `rows` that no store shows,
     /// since their partition is not open. Those for which `is_so` says no once
-    /// the rows are held stay. It is a cascade, so it is validated and stored
-    /// as one.
+    /// the rows are held stay, and those that have lost their reason. `opener`
+    /// is removed and counts as gone, although it can be back. It is a cascade,
+    /// so it is validated and stored as one.
     pub(crate) fn admit_removal(
         &self,
-        rows: &[Arc<dyn AnyItem>],
+        rows: &[Going],
+        opener: Option<&Arc<dyn AnyItem>>,
         is_so: impl Fn(&Arc<dyn AnyItem>) -> bool,
         queue: impl FnOnce(Vec<Arc<dyn AnyItem>>, Origin),
     ) -> Result<(), PersistError> {
         let before = |row: &Arc<dyn AnyItem>| Some(Arc::clone(row));
-        if self.rewrite_plan(&[], rows, Origin::Cascade)?.is_some() {
+        let mut asked = rows.to_vec();
+        let rows: Vec<_> = rows.iter().map(|(row, _)| Arc::clone(row)).collect();
+        if self.rewrite_plan(&[], &rows, Origin::Cascade)?.is_some() {
             return Err(PersistError {
                 entity_type: Arc::from(rows.first().map_or("mutation", |row| row.entity_type())),
                 message: "a rewriter would change the removal of a row whose partition is not open"
                     .into(),
             });
         }
-        self.validate_plan_over(&[], rows, Some(&before))?;
+        self.validate_plan_over(&[], &rows, Some(&before))?;
         let mut handed = self.make_first(rows.iter().map(|row| (row, MEventType::DEL)));
         let held = self.hold_rows(rows.iter());
-        let rows: Vec<_> = rows.iter().filter(|row| is_so(row)).cloned().collect();
-        handed.retain(|made| is_so(&made.item));
+        asked.retain(|(row, _)| is_so(row));
+        let mut reasons = self.relationship_manager.reasons(self).without(opener);
+        let goes = reasons.going_together(&asked);
+        let rows: Vec<_> = asked
+            .into_iter()
+            .map(|(row, _)| row)
+            .filter(|row| goes.contains(&row_name(row)))
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        handed.retain(|made| goes.contains(&row_name(&made.item)));
         self.hand_over_first(handed, before)?;
         for row in &rows {
             if !self.hands_over_first(row.entity_type()) {
@@ -3416,6 +3466,11 @@ impl MykoServerContext {
                     origin,
                     None,
                     mode,
+                    if change == MEventType::DEL {
+                        items.to_vec()
+                    } else {
+                        Vec::new()
+                    },
                 )?;
                 return Ok(true);
             }
@@ -3508,6 +3563,7 @@ impl MykoServerContext {
                         upserts,
                         deletes,
                         expected_graph_generation,
+                        asked,
                     } => {
                         let applied = self.emit_replace_grouped(
                             &upserts,
@@ -3515,7 +3571,7 @@ impl MykoServerContext {
                             pending.origin,
                             pending.mode,
                             expected_graph_generation,
-                            None,
+                            Keeps::Asked(&asked),
                         )?;
                         debug_assert!(applied, "unconditional replacement must apply");
                     }
@@ -3641,6 +3697,7 @@ impl MykoServerContext {
                         origin,
                         expected_graph_generation,
                         EdgeApplyMode::Authoritative,
+                        Vec::new(),
                     )
                 },
             )
@@ -3651,6 +3708,7 @@ impl MykoServerContext {
         Ok(applied)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn submit_replace_mutation_inner_coordinated(
         &self,
         upserts: Vec<Arc<dyn AnyItem>>,
@@ -3658,6 +3716,7 @@ impl MykoServerContext {
         origin: Origin,
         expected_graph_generation: Option<u64>,
         mode: EdgeApplyMode,
+        asked: Vec<Arc<dyn AnyItem>>,
     ) -> Result<bool, PersistError> {
         if origin.should_prepare() {
             if let Some(plan) = self.rewrite_plan(&upserts, &deletes, origin)? {
@@ -3667,6 +3726,7 @@ impl MykoServerContext {
                     origin,
                     expected_graph_generation,
                     mode,
+                    asked,
                 );
             }
             self.validate_plan(&upserts, &deletes)?;
@@ -3682,7 +3742,7 @@ impl MykoServerContext {
             if expected_graph_generation.is_some() {
                 return Ok(false);
             }
-            self.enqueue_causal_replace(upserts, deletes, origin, mode, None)?;
+            self.enqueue_causal_replace(upserts, deletes, origin, mode, None, asked)?;
             return Ok(true);
         }
 
@@ -3701,7 +3761,14 @@ impl MykoServerContext {
         });
 
         let result = (|| {
-            self.enqueue_causal_replace(upserts, deletes, origin, mode, expected_graph_generation)?;
+            self.enqueue_causal_replace(
+                upserts,
+                deletes,
+                origin,
+                mode,
+                expected_graph_generation,
+                asked,
+            )?;
             loop {
                 let pending = CAUSAL_STATES.with(|slot| {
                     let mut slot = slot.borrow_mut();
@@ -3732,6 +3799,7 @@ impl MykoServerContext {
                         upserts,
                         deletes,
                         expected_graph_generation,
+                        asked,
                     } => {
                         let applied = self.emit_replace_grouped(
                             &upserts,
@@ -3739,7 +3807,7 @@ impl MykoServerContext {
                             pending.origin,
                             pending.mode,
                             expected_graph_generation,
-                            None,
+                            Keeps::Asked(&asked),
                         )?;
                         if !applied {
                             return Ok(false);
@@ -3797,6 +3865,55 @@ impl MykoServerContext {
         }
     }
 
+    /// Those of `asked` whose removal a rule asked for and which stay. The row,
+    /// as it is now and wherever it is, no longer says that it is to go. What
+    /// somebody removes by name is never among them. The rows are held.
+    ///
+    /// Whoever asked for the removal has what it wants, so this is no error.
+    /// Nothing follows from a removal that is not made, so what belongs to such
+    /// a row stays as well.
+    pub(crate) fn lost_their_reason(
+        &self,
+        asked: &[Arc<dyn AnyItem>],
+        change: MEventType,
+        origin: Origin,
+    ) -> HashSet<RowName> {
+        if change != MEventType::DEL || !RelationshipManager::has_reason(origin) {
+            return HashSet::new();
+        }
+        let mut reasons = self.relationship_manager.reasons(self);
+        let stays: Vec<_> = asked
+            .iter()
+            .filter(|row| {
+                self.newest(row)
+                    .is_some_and(|newest| !reasons.is_going(&newest, origin))
+            })
+            .collect();
+        if !stays.is_empty() {
+            CAUSAL_STATES.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let states = slot.iter_mut();
+                for state in states.filter(|at| Arc::ptr_eq(&at.owner, &self.causal_counters)) {
+                    for row in &stays {
+                        state.seen.forget(row, change);
+                    }
+                }
+            });
+        }
+        stays.into_iter().map(row_name).collect()
+    }
+
+    /// The row as its newest write left it, in any partition or waiting.
+    fn newest(&self, row: &Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>> {
+        let (entity_type, id) = (row.entity_type(), row.id());
+        self.partitions()
+            .filter(|partitions| partitions.is_partitioned(entity_type))
+            .map_or_else(
+                || self.registry.owner(entity_type).one_row(entity_type, &id),
+                |partitions| partitions.newest(entity_type, &id),
+            )
+    }
+
     fn canonical_item(&self, item: &dyn AnyItem) -> Option<Arc<dyn AnyItem>> {
         self.registry
             .get(item.entity_type())
@@ -3833,6 +3950,10 @@ impl MykoServerContext {
         // another partition by now, and is not brought back.
         let is_fixup = matches!(origin, Origin::RelationshipFixup);
         if is_fixup && !self.is_placed_here(&item) {
+            return Ok(());
+        }
+        let asked = std::slice::from_ref(&item);
+        if !self.lost_their_reason(asked, change, origin).is_empty() {
             return Ok(());
         }
         let old = self.canonical_item(item.as_ref());
@@ -4002,7 +4123,7 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
         }
 
-        let handed = if origin.should_persist() {
+        let mut handed = if origin.should_persist() {
             self.make_first(by_type.values().flatten().map(|item| (item, change)))
         } else {
             Vec::new()
@@ -4020,6 +4141,14 @@ impl MykoServerContext {
                     // Memory never shows it, so nobody hears of it.
                     Arrival::Late => false,
                 });
+            }
+            by_type.retain(|_, group| !group.is_empty());
+        }
+        let stays = self.lost_their_reason(items, change, origin);
+        if !stays.is_empty() {
+            handed.retain(|made| !stays.contains(&row_name(&made.item)));
+            for group in by_type.values_mut() {
+                group.retain(|item| !stays.contains(&row_name(item)));
             }
             by_type.retain(|_, group| !group.is_empty());
         }
@@ -4205,7 +4334,7 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
         expected_graph_generation: Option<u64>,
-        shows: Option<&mut ShowsPeerRow<'_>>,
+        keeps: Keeps<'_, '_>,
     ) -> Result<bool, PersistError> {
         let Some(first_item) = upserts.first().or_else(|| deletes.first()) else {
             return Ok(true);
@@ -4241,20 +4370,40 @@ impl MykoServerContext {
         } else {
             Vec::new()
         };
-        let held = self.hold_rows(deletes.iter().chain(upserts));
-        let kept = shows.map(|shows| {
-            let mut keep = |items: &[Arc<dyn AnyItem>], change| -> Vec<_> {
-                items
-                    .iter()
-                    .filter(|item| shows(item, change, self.canonical_item(item.as_ref())))
-                    .cloned()
-                    .collect()
-            };
-            (
-                keep(upserts, MEventType::SET),
-                keep(deletes, MEventType::DEL),
-            )
-        });
+        let asked = match &keeps {
+            Keeps::Asked(asked) => asked,
+            Keeps::Peer(_) => &[][..],
+        };
+        let held = self.hold_rows(deletes.iter().chain(upserts).chain(asked));
+        let kept = match keeps {
+            Keeps::Peer(shows) => {
+                let mut keep = |items: &[Arc<dyn AnyItem>], change| -> Vec<_> {
+                    items
+                        .iter()
+                        .filter(|item| shows(item, change, self.canonical_item(item.as_ref())))
+                        .cloned()
+                        .collect()
+                };
+                Some((
+                    keep(upserts, MEventType::SET),
+                    keep(deletes, MEventType::DEL),
+                ))
+            }
+            Keeps::Asked(asked) => {
+                let stays = self.lost_their_reason(asked, MEventType::DEL, origin);
+                if !asked.is_empty() && stays.len() == asked.len() {
+                    // What the rewriter adds comes with the removal.
+                    return Ok(true);
+                }
+                handed.retain(|made| !stays.contains(&row_name(&made.item)));
+                let keep = |items: &[Arc<dyn AnyItem>]| -> Vec<_> {
+                    let mut items = items.to_vec();
+                    items.retain(|item| !stays.contains(&row_name(item)));
+                    items
+                };
+                (!stays.is_empty()).then(|| (keep(upserts), keep(deletes)))
+            }
+        };
         let (upserts, deletes) = kept
             .as_ref()
             .map_or((upserts, deletes), |(upserts, deletes)| {
@@ -4636,7 +4785,7 @@ impl MykoServerContext {
                         Origin::Peer,
                         EdgeApplyMode::Federated,
                         None,
-                        Some(shows),
+                        Keeps::Peer(shows),
                     )
                 })
         })?;

@@ -48,6 +48,15 @@
 //! parent can be further on in it. The start does that once it is through, also
 //! for the rows that wait.
 //!
+//! A rule finds the rows that are to go before it holds them. That can be a
+//! check, the cascade of a parent or an owner that went, or the removal of the
+//! row that opened the partition. A command can write such a row meanwhile. So
+//! the row is judged again in the hold in which it is removed, as it is then
+//! and wherever it is. It goes while it names something that is nowhere. One
+//! whose owner went goes also while no owner lists it. Else it stays, and so
+//! does what belongs to it. The command that set the removal off succeeds all
+//! the same. A row that somebody removes by name is not judged.
+//!
 //! The end of a partition is not the end of its rows. But the row that opened
 //! it is a row like any other. When that is removed, the rows that belong to
 //! it by `belongs_to`, `ensure_for` or a cascading edge are removed as well,
@@ -130,7 +139,8 @@
 //! changes nothing there, and its relationships do not run either. So when a
 //! row is removed and set again at the same moment, the rows that belong to it
 //! can stay, in memory and on the disk alike, although the removal comes first
-//! in the log. Whoever needs them gone removes them too.
+//! in the log. They stay as well when the row is back before they are removed.
+//! Whoever needs them gone removes them too.
 //!
 //! What an admitted write derives is part of it: it is applied in its own
 //! partition, even once that partition stopped admitting writes, and is
@@ -203,7 +213,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::{
     MykoServerContext, OperationProvenance, context::Origin, pending_writes as pending,
-    persister::PersistError, stored_answer::Operation,
+    persister::PersistError, relationship_manager::Going, stored_answer::Operation,
 };
 use crate::{
     core::item::{AnyItem, Eventable},
@@ -1382,27 +1392,28 @@ impl Partition {
         }
         // Queued while its rows are held, so that the writes of a row reach
         // memory in the order in which they have their places in the store.
-        let mut ticket = 0;
+        let mut ticket = None;
         self.ctx.admit(
             items,
             change,
             origin,
             mode,
             |item| self.admitted(item),
-            |origin| {
-                for item in items {
+            |items, origin| {
+                for item in &items {
                     self.transit.sent(item, change);
                 }
                 let partition = Arc::clone(self);
-                let items = items.to_vec();
-                ticket = self.queue(Box::new(move || {
+                ticket = Some(self.queue(Box::new(move || {
                     let _operation = partition.ctx.restore_operation(provenance);
                     partition.apply(items, change, origin, mode);
-                }));
+                })));
             },
         )?;
         drop(admitting);
-        self.dispatch(ticket);
+        if let Some(ticket) = ticket {
+            self.dispatch(ticket);
+        }
         Ok(())
     }
 
@@ -2203,9 +2214,15 @@ impl Partitions {
             let rows = placements.rows.iter();
             return rows.filter_map(|row| row.row().cloned()).collect();
         }
-        let mut rows = self.whereabouts.waiting(|_| false);
-        rows.retain(|row| row.entity_type() == entity_type);
-        rows
+        self.whereabouts.of_type(entity_type)
+    }
+
+    /// The row of a partitioned type as its newest write left it.
+    pub(crate) fn newest(&self, entity_type: &'static str, id: &Arc<str>) -> Option<Item> {
+        self.placements.get(entity_type).map_or_else(
+            || self.whereabouts.newest(entity_type, id),
+            |placements| placements.rows.get(id)?.value().row().cloned(),
+        )
     }
 
     /// The routed rows that are in partition `key` or on their way there.
@@ -2693,7 +2710,7 @@ impl Partitions {
         let relations = self.root.relations();
         let orphans = relations.orphans(&self.root, rows);
         if !orphans.is_empty() {
-            self.remove_waiting(relations.gone_with(rows, &orphans));
+            self.remove_waiting(relations.gone_with(rows, orphans), None);
         }
     }
 
@@ -2764,11 +2781,9 @@ impl Partitions {
         }
         let mut rows = self.whereabouts.rows(&Some(PartitionKey(opener.id()))).0;
         rows.extend(self.held());
-        let gone = self
-            .root
-            .relations()
-            .gone_with(&rows, std::slice::from_ref(opener));
-        self.remove_waiting(gone);
+        let removed = vec![(Arc::clone(opener), Origin::Cascade)];
+        let gone = self.root.relations().gone_with(&rows, removed);
+        self.remove_waiting(gone, Some(opener));
     }
 
     /// A crash interrupted the removal of `row`. It would have removed these.
@@ -2798,47 +2813,81 @@ impl Partitions {
     /// Remove `gone`, rows that no partition shows, in memory and from the
     /// store. No command made these writes, as with all that a shared write
     /// derives in a partition.
-    fn remove_waiting(&self, gone: Vec<Item>) {
-        let Some(first) = gone.first() else {
+    ///
+    /// The rows that name one partition are removed as one, so a validator that
+    /// refuses one of them keeps them all. A row that is judged while the row
+    /// that it goes with is still there stays. When that one goes after it, it
+    /// is asked for again. `opener` is as in
+    /// [`admit_removal`](MykoServerContext::admit_removal).
+    fn remove_waiting(&self, gone: Vec<Going>, opener: Option<&Item>) {
+        let Some((first, _)) = gone.first() else {
             return;
         };
         let name = super::context::name_of(std::slice::from_ref(first), MEventType::DEL);
-        let mut keyed: BTreeMap<Option<PartitionKey>, Vec<Item>> = BTreeMap::new();
-        let mut routed = Vec::new();
-        for row in gone {
-            let entity_type = row.entity_type();
-            if let Some(placements) = self.placements.get(entity_type) {
-                routed.push((placements, row));
-            } else if let Some(named) = self.whereabouts.place_of(entity_type, &row.id()) {
-                keyed.entry(named).or_default().push(row);
-            }
-        }
         let _scope = self.root.restore_operation(None);
         self.root.as_command(&super::context::CASCADE, name, || {
-            for (named, rows) in keyed {
-                self.remove_keyed(&named, &rows);
-            }
-            for (placements, row) in routed {
-                Self::warn_of(self.remove_routed(placements, &row));
+            let mut asked = gone;
+            loop {
+                let count = asked.len();
+                asked = self.remove_those_that_go(asked, opener);
+                if asked.is_empty() || asked.len() == count {
+                    return;
+                }
             }
         });
     }
 
-    fn warn_of(removed: Result<(), PersistError>) {
-        if let Err(error) = removed {
-            tracing::error!(%error, "a row that waits for a partition could not be removed");
+    /// Removes those of `asked` that go now. Returns those that still wait and
+    /// were not refused.
+    fn remove_those_that_go(&self, asked: Vec<Going>, opener: Option<&Item>) -> Vec<Going> {
+        let mut keyed: BTreeMap<Named, Vec<Going>> = BTreeMap::new();
+        let mut routed = Vec::new();
+        for going in asked {
+            let entity_type = going.0.entity_type();
+            if let Some(placements) = self.placements.get(entity_type) {
+                routed.push((placements, going));
+            } else if let Some(named) = self.whereabouts.place_of(entity_type, &going.0.id()) {
+                keyed.entry(named).or_default().push(going);
+            }
         }
+        let mut left = Vec::new();
+        for (named, rows) in keyed {
+            if self.remove_keyed(&named, &rows, opener) {
+                left.extend(rows);
+            }
+        }
+        for (placements, going) in routed {
+            if Self::is_done(self.remove_routed(placements, &going, opener)) {
+                left.push(going);
+            }
+        }
+        left.retain(|(row, _)| {
+            self.newest(row.entity_type(), &row.id())
+                .is_some_and(|newest| Arc::ptr_eq(&newest, row))
+        });
+        left
+    }
+
+    /// Whether nobody refused it. Warns of a refusal.
+    fn is_done(removed: Result<(), PersistError>) -> bool {
+        removed
+            .inspect_err(|error| {
+                tracing::error!(%error, "a row that waits for a partition could not be removed");
+            })
+            .is_ok()
     }
 
     /// Remove rows that name a partition which is not open. One that has not
-    /// finished to close can open again as it is, so it hears of it.
-    fn remove_keyed(&self, named: &Named, rows: &[Item]) {
+    /// finished to close can open again as it is, so it hears of it. Returns
+    /// whether nobody refused it.
+    fn remove_keyed(&self, named: &Named, rows: &[Going], opener: Option<&Item>) -> bool {
         let closing = named
             .as_ref()
             .and_then(|key| self.closing.lock().get(key).cloned());
         let mut ticket = None;
         let removed = self.root.admit_removal(
             rows,
+            opener,
             |row| self.whereabouts.is_newest(named, row),
             |rows, origin| {
                 for row in &rows {
@@ -2857,29 +2906,32 @@ impl Partitions {
                 })));
             },
         );
-        Self::warn_of(removed);
+        let is_done = Self::is_done(removed);
         if let (Some(partition), Some(ticket)) = (&closing, ticket) {
             partition.dispatch(ticket);
         }
         self.whereabouts.forget_empty(named);
+        is_done
     }
 
     /// Remove a routed row that waits.
-    fn remove_routed(&self, placements: &Placements, row: &Item) -> Result<(), PersistError> {
-        let id = row.id();
+    fn remove_routed(
+        &self,
+        placements: &Placements,
+        row: &Going,
+        opener: Option<&Item>,
+    ) -> Result<(), PersistError> {
+        let id = row.0.id();
         let _stripe = placements.lock([&id]);
         self.root.admit_removal(
             std::slice::from_ref(row),
+            opener,
             |row| {
                 placements.rows.get(&id).is_some_and(|placed| {
                     matches!(placed.value(), Placement::Held(now) if Arc::ptr_eq(now, row))
                 })
             },
-            |rows, _| {
-                if !rows.is_empty() {
-                    drop(placements.rows.remove(&id));
-                }
-            },
+            |_, _| drop(placements.rows.remove(&id)),
         )
     }
 
@@ -3014,6 +3066,14 @@ impl Partitions {
         let mut closing = Vec::new();
         let is_in_partition = Domain::propagating().is_some_and(|wave| !wave.is_root());
         for mut item in items {
+            // A routed row can have left this partition since it was found. A
+            // wave cannot write it elsewhere, and need not when it stays.
+            if is_in_partition && self.placements.contains_key(item.entity_type()) {
+                let asked = std::slice::from_ref(&item);
+                if !from.lost_their_reason(asked, change, origin).is_empty() {
+                    continue;
+                }
+            }
             match self.schema.routes.get(item.entity_type()) {
                 None => shared.push(item),
                 Some(Route::Keyed(key_of)) => {
@@ -3248,7 +3308,7 @@ impl Partitions {
             // A write that names no route takes no stripe, so what the row is
             // now is asked while the row is held.
             |_| previous(&id).as_ref().and_then(Placement::row).cloned(),
-            |origin| {
+            |_, origin| {
                 let write = Write {
                     origin,
                     ..write.clone()

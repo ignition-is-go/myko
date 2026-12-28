@@ -7,19 +7,31 @@
 //!
 //! Rows that no store holds, since their partition is not open, have no
 //! cascade. [`RelationshipManager::gone_with`] finds what a cascade would take.
+//!
+//! Whoever asks for a removal here saw the row before it was held. By the time
+//! of the removal a command can have given it another parent, and another
+//! place. So [`Reasons`] judges the row again as it is then, in one hold with
+//! its removal. This is the one place that says whether a reason still holds.
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Arc, MykoServerContext, PersistError, RelationshipManager, debug, info};
+use super::{
+    Arc, FkExtractor, MykoServerContext, OwnsManyLookup, PersistError, RelationshipManager, debug,
+    info,
+};
 use crate::{
     core::item::AnyItem,
     graph::{EdgeRegistration, EndpointDeletePolicy},
+    server::Origin,
 };
 
 type Item = Arc<dyn AnyItem>;
-type RowName = (Arc<str>, Arc<str>);
+pub type RowName = (Arc<str>, Arc<str>);
 
-fn name_of(item: &Item) -> RowName {
+/// A row, and the origin of its removal, which says why it is to go.
+pub type Going = (Item, Origin);
+
+pub fn row_name(item: &Item) -> RowName {
     (Arc::from(item.entity_type()), item.id())
 }
 
@@ -38,14 +50,159 @@ fn cascading_ends(registration: &EdgeRegistration, edge: &Item) -> Vec<RowName> 
     .collect()
 }
 
+/// What the rows of one type name, so that a row goes when one of these goes.
+struct Names {
+    fields: Vec<(&'static str, FkExtractor)>,
+    edge: Option<&'static EdgeRegistration>,
+}
+
+impl Names {
+    fn of(&self, row: &Item) -> impl Iterator<Item = RowName> {
+        let fields = self.fields.iter().filter_map(|(parent, extract)| {
+            let id = extract(row.as_any())?;
+            Some((Arc::from(*parent), id))
+        });
+        let ends = self.edge.map(|edge| cascading_ends(edge, row));
+        fields.chain(ends.into_iter().flatten())
+    }
+}
+
+/// The owners that have each row on their list.
+type OwnersOf = HashMap<Arc<str>, Vec<RowName>>;
+
+/// Judges whether the removals that a rule asked for still have their reason.
+///
+/// The reason is in what the row says and in what is there, and not in what
+/// whoever asked had seen. A row goes while it names something that is nowhere.
+/// One whose owner went goes too while no owner lists it.
+pub struct Reasons<'a> {
+    relations: &'a RelationshipManager,
+    ctx: &'a MykoServerContext,
+    names: HashMap<&'static str, Names>,
+    /// The owners of each child, by the type of the child and the position of
+    /// the relation among those of this type.
+    owners: HashMap<(&'static str, usize), OwnersOf>,
+    /// Rows that are there and go in the same hold.
+    going: HashSet<RowName>,
+}
+
+impl Reasons<'_> {
+    /// Count `row` as gone.
+    pub(crate) fn without(mut self, row: Option<&Item>) -> Self {
+        self.going.extend(row.map(row_name));
+        self
+    }
+
+    /// Whether `row`, as it is now, goes for a removal of this `origin`.
+    pub(crate) fn is_going(&mut self, row: &Item, origin: Origin) -> bool {
+        let entity_type = row.entity_type();
+        let names = self
+            .names
+            .entry(entity_type)
+            .or_insert_with(|| self.relations.names_of(entity_type));
+        names
+            .of(row)
+            .any(|name| self.going.contains(&name) || !self.ctx.is_anywhere(&name.0, &name.1))
+            || matches!(origin, Origin::OwnerGone) && self.is_on_no_list(row)
+    }
+
+    /// Those of `rows` that go. They are held together, so a row goes with
+    /// another one of them.
+    pub(crate) fn going_together(&mut self, rows: &[Going]) -> HashSet<RowName> {
+        let mut found = HashSet::new();
+        loop {
+            let before = found.len();
+            for (row, origin) in rows {
+                let name = row_name(row);
+                if !found.contains(&name) && self.is_going(row, *origin) {
+                    self.going.insert(name.clone());
+                    found.insert(name);
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    }
+
+    fn is_on_no_list(&mut self, row: &Item) -> bool {
+        let owners = self.relations.owns_many_by_foreign.get(row.entity_type());
+        owners
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .any(|(at, owner)| !self.is_listed(at, owner, row))
+    }
+
+    /// Whether an owner that is there and stays has `child` on its list.
+    fn is_listed(&mut self, at: usize, owner: &OwnsManyLookup, child: &Item) -> bool {
+        let owners = self
+            .owners
+            .entry((child.entity_type(), at))
+            .or_insert_with(|| {
+                let mut owners = OwnersOf::new();
+                for row in self.ctx.rows_anywhere(owner.local_type) {
+                    for id in (owner.extract_ids)(row.as_any()).unwrap_or_default() {
+                        owners.entry(id).or_default().push(row_name(&row));
+                    }
+                }
+                owners
+            });
+        owners
+            .get(&child.id())
+            .is_some_and(|owners| owners.iter().any(|name| !self.going.contains(name)))
+    }
+}
+
 impl RelationshipManager {
+    /// Whether removals of this origin are asked for by a rule, and so are
+    /// judged by [`Reasons`]. What a person removes by name is not.
+    pub(crate) const fn has_reason(origin: Origin) -> bool {
+        matches!(origin, Origin::Cascade | Origin::OwnerGone)
+    }
+
+    pub(crate) fn reasons<'a>(&'a self, ctx: &'a MykoServerContext) -> Reasons<'a> {
+        Reasons {
+            relations: self,
+            ctx,
+            names: HashMap::new(),
+            owners: HashMap::new(),
+            going: HashSet::new(),
+        }
+    }
+
+    /// What a row of `entity_type` names by `belongs_to`, by `ensure_for` and as
+    /// an end whose removal removes the edge.
+    fn names_of(&self, entity_type: &str) -> Names {
+        let belongs = self
+            .belongs_to_by_local
+            .get(entity_type)
+            .into_iter()
+            .flatten()
+            .map(|lookup| (lookup.foreign_type, lookup.extract_fk));
+        let depends = self
+            .ensure_for_by_dependency
+            .values()
+            .flatten()
+            .filter(|lookup| lookup.local_type == entity_type)
+            .flat_map(|lookup| &lookup.dependencies)
+            .map(|dependency| (dependency.foreign_type, dependency.extract_fk));
+        Names {
+            fields: belongs.chain(depends).collect(),
+            edge: inventory::iter::<EdgeRegistration>
+                .into_iter()
+                .find(|registration| registration.edge_type == entity_type),
+        }
+    }
+
     /// Those of `rows` that a start removes: a row that names a parent which is
     /// nowhere, and a row of an owned type that no owner lists. A parent that
     /// exists and is not loaded counts as there.
-    pub(crate) fn orphans(&self, ctx: &MykoServerContext, rows: &[Item]) -> Vec<Item> {
+    pub(crate) fn orphans(&self, ctx: &MykoServerContext, rows: &[Item]) -> Vec<Going> {
+        let mut reasons = self.reasons(ctx);
         let mut parents: HashMap<(&'static str, Arc<str>), bool> = HashMap::new();
         let mut owned: HashMap<&'static str, Vec<&Item>> = HashMap::new();
-        let mut orphans: Vec<Item> = Vec::new();
+        let mut orphans: Vec<Going> = Vec::new();
         for row in rows {
             let entity_type = row.entity_type();
             if self.owns_many_by_foreign.contains_key(entity_type) {
@@ -64,15 +221,16 @@ impl RelationshipManager {
                     "RelationshipManager: ORPHAN {entity_type} {} belongs to {parent_type} {parent}, which is not there",
                     row.id()
                 );
-                orphans.push(Arc::clone(row));
+                orphans.push((Arc::clone(row), Origin::Cascade));
             }
         }
         for (entity_type, children) in owned {
-            for lookup in self
+            for (at, lookup) in self
                 .owns_many_by_foreign
                 .get(entity_type)
                 .into_iter()
                 .flatten()
+                .enumerate()
             {
                 if ctx.registry.unloaded().has_any(lookup.local_type) {
                     info!(
@@ -81,22 +239,16 @@ impl RelationshipManager {
                     );
                     continue;
                 }
-                let listed: HashSet<Arc<str>> = ctx
-                    .rows_anywhere(lookup.local_type)
-                    .iter()
-                    .filter_map(|parent| (lookup.extract_ids)(parent.as_any()))
-                    .flatten()
-                    .collect();
-                for child in children
-                    .iter()
-                    .filter(|child| !listed.contains(&child.id()))
-                {
+                for child in &children {
+                    if reasons.is_listed(at, lookup, child) {
+                        continue;
+                    }
                     debug!(
                         "RelationshipManager: ORPHAN {entity_type} {} is in the list of no {}",
                         child.id(),
                         lookup.local_type
                     );
-                    orphans.push(Arc::clone(child));
+                    orphans.push((Arc::clone(child), Origin::OwnerGone));
                 }
             }
         }
@@ -106,47 +258,35 @@ impl RelationshipManager {
     /// Those of `rows` that go with `removed`, as a cascade takes them, and
     /// those that go with these. Whoever goes with a row comes after it. A
     /// row of `removed` is among them when it is one of `rows`.
-    pub(crate) fn gone_with(&self, rows: &[Item], removed: &[Item]) -> Vec<Item> {
+    pub(crate) fn gone_with(&self, rows: &[Item], removed: Vec<Going>) -> Vec<Going> {
         let mut by_name: HashMap<RowName, &Item> = HashMap::new();
         let mut children: HashMap<RowName, Vec<&Item>> = HashMap::new();
-        let edges: HashMap<&str, &EdgeRegistration> = inventory::iter::<EdgeRegistration>
-            .into_iter()
-            .map(|registration| (registration.edge_type, registration))
-            .collect();
-        let ensured: Vec<_> = self.ensure_for_by_dependency.values().flatten().collect();
+        let mut names: HashMap<&'static str, Names> = HashMap::new();
         for row in rows {
             let entity_type = row.entity_type();
-            by_name.insert(name_of(row), row);
-            let belongs = self
-                .belongs_to_by_local
-                .get(entity_type)
-                .into_iter()
-                .flatten()
-                .map(|lookup| (lookup.foreign_type, lookup.extract_fk));
-            let depends = ensured
-                .iter()
-                .filter(|lookup| lookup.local_type == entity_type)
-                .flat_map(|lookup| &lookup.dependencies)
-                .map(|dependency| (dependency.foreign_type, dependency.extract_fk));
-            let named = belongs
-                .chain(depends)
-                .filter_map(|(parent, extract)| Some((parent.into(), extract(row.as_any())?)));
-            let ends = edges
-                .get(entity_type)
-                .map_or_else(Vec::new, |registration| cascading_ends(registration, row));
-            for parent in named.chain(ends) {
+            by_name.insert(row_name(row), row);
+            let names = names
+                .entry(entity_type)
+                .or_insert_with(|| self.names_of(entity_type));
+            for parent in names.of(row) {
                 children.entry(parent).or_default().push(row);
             }
         }
         let mut found: HashSet<RowName> = HashSet::new();
-        let mut gone: Vec<Item> = Vec::new();
-        let mut next: Vec<Item> = removed.to_vec();
-        while let Some(row) = next.pop() {
-            let name = name_of(&row);
+        let mut gone: Vec<Going> = Vec::new();
+        let mut ownerless: HashSet<RowName> = HashSet::new();
+        let mut next: Vec<Going> = removed;
+        while let Some((row, origin)) = next.pop() {
+            let name = row_name(&row);
+            // It can go for more than one reason.
+            if matches!(origin, Origin::OwnerGone) {
+                ownerless.insert(name.clone());
+            }
             if !found.insert(name.clone()) {
                 continue;
             }
-            next.extend(children.get(&name).into_iter().flatten().copied().cloned());
+            let named_by = children.get(&name).into_iter().flatten();
+            next.extend(named_by.map(|child| (Arc::clone(child), Origin::Cascade)));
             for lookup in self
                 .owns_many_by_local
                 .get(row.entity_type())
@@ -157,11 +297,16 @@ impl RelationshipManager {
                 next.extend(owned.into_iter().filter_map(|id| {
                     by_name
                         .get(&(Arc::from(lookup.foreign_type), id))
-                        .map(|child| Arc::clone(child))
+                        .map(|child| (Arc::clone(child), Origin::OwnerGone))
                 }));
             }
             if by_name.contains_key(&name) {
-                gone.push(row);
+                gone.push((row, origin));
+            }
+        }
+        for (row, origin) in &mut gone {
+            if ownerless.contains(&row_name(row)) {
+                *origin = Origin::OwnerGone;
             }
         }
         gone
@@ -183,9 +328,9 @@ impl RelationshipManager {
         if !orphans.is_empty() {
             info!("RelationshipManager: {} orphans removed", orphans.len());
         }
-        orphans
-            .iter()
-            .try_for_each(|row| Self::publish_del_cascade(ctx, row.entity_type(), &row.id()))
+        orphans.iter().try_for_each(|(row, origin)| {
+            Self::publish_del_cascade(ctx, row.entity_type(), &row.id(), *origin)
+        })
     }
 
     /// The rows in the stores of `ctx` that can be orphans.
