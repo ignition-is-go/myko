@@ -1,0 +1,20 @@
+¶ditem©dbodyyÙ## What happens
+
+Live edge counts (`watch_count_matching`) and graph windows can end on a wrong number and stay wrong, when a caller writes edges inside a `hyphae::batch` of its own while other threads write edges too.
+
+## Evidence
+
+- Measured on feat/federation at 616c7bccb: wrong in 1,811 of 20,000 rounds with 8 writing threads and a batch of the caller's own. Without such a batch: 0 of 20,000.
+- Not run on `main`. The code has the same form (read at 3a8b76e8a, `libs/myko/core/src/core/graph.rs:3795`).
+
+## Cause (read from code)
+
+The running count is right and changes under the graph authority. The result is then written with `result.set(next)` to a plain cell, which keeps no order. When the caller's outer batch closes only after the authority was let go, two threads can deliver their values in the other order. The older value wins.
+
+## Suggested fix
+
+Give each value its place in the order, and refuse one that is older than what the cell holds. Or deliver through a map, which keeps order. Holding the authority for longer is not a fix, see the deadlock issue. A fix is on feat/federation work: commit 1f80560ff on `fed-undo-gate`, not reviewed yet.
+
+## Done when
+
+A test with 8 writers, each in its own batch, ends on the right count in 20,000 rounds.gcreatedx2026-12-28T20:00:27.305306ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx adfb3088753e443eb103998abcd80478flabelsÅcbughprioritybP1iprojectIdx de9416570df4447d8687b0103b13ae27etitlex^Live edge counts and graph windows end wrong when callers batch edge writes on several threadsjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.305423Zbtxx$d3f838e7-b8a7-4bf5-9795-edf7327372b4hsourceIdgmalcolm
