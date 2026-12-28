@@ -5,7 +5,11 @@
 //! the commit of the round, and only then is anything sent. After that the
 //! rows that peers changed are handed to whoever shows them.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use myko::{
     item::{SharedAt, TypeKind, item_origin, type_kind},
@@ -13,8 +17,8 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    CONTROL, ChainId, Grant, Holder, NodeId, Removal, Removed, Root, Scope, Signer as _, Statement,
-    Subject, TypeName,
+    CONTROL, ChainId, Grant, Holder, NodeId, PublicKey, Removal, Removed, Root, Scope,
+    Signer as _, Statement, Subject, TypeName,
 };
 use myko_journal::{Journal, JournalError};
 use myko_node::HeadReading;
@@ -54,6 +58,18 @@ pub(super) fn join<J: Journal + Send + 'static>(
             "the network was made for another journal than this store has".to_owned(),
         )),
     }
+}
+
+/// A removal of access that waits until the peer has heard that it may read
+/// the root no more.
+pub(super) struct Parting {
+    change: AccessChange,
+    reply: Reply,
+    peer: PublicKey,
+    root: Root,
+    ask: u64,
+    since: Instant,
+    is_heard: bool,
 }
 
 fn failed(error: impl std::fmt::Display) -> JournalError {
@@ -141,8 +157,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 } => {
                     tracing::info!(%peer, ?why, "a peer is gone");
                     self.offers.closed(&peer);
+                    self.heard_parting(&peer, None);
                     is_changed = true;
                 }
+                Event::Answered { peer, ask, .. } => self.heard_parting(&peer, Some(ask)),
                 Event::Changed(_) => is_changed = true,
                 _ => {}
             }
@@ -157,9 +175,81 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// when the commit of this round is stored.
     fn change_access(&mut self) {
         for (change, reply) in std::mem::take(&mut self.access) {
+            match self.part(&change) {
+                Ok(Some((peer, root, ask))) => {
+                    self.parting.push(Parting {
+                        change,
+                        reply,
+                        peer,
+                        root,
+                        ask,
+                        since: Instant::now(),
+                        is_heard: false,
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    drop(reply.send(Err(why)));
+                    continue;
+                }
+            }
             match self.change_one(&change) {
                 Ok(()) => self.access_asked.push(reply),
                 Err(why) => drop(reply.send(Err(why))),
+            }
+        }
+        let limit = crate::net::part_wait();
+        let is_over = |parting: &Parting| {
+            parting.is_heard || limit.is_some_and(|limit| parting.since.elapsed() >= limit)
+        };
+        let (over, waiting) = std::mem::take(&mut self.parting)
+            .into_iter()
+            .partition(is_over);
+        self.parting = waiting;
+        for parting in over {
+            self.offers.parted(&parting.peer, &parting.root);
+            match self.change_one(&parting.change) {
+                Ok(()) => self.access_asked.push(parting.reply),
+                Err(why) => drop(parting.reply.send(Err(why))),
+            }
+        }
+    }
+
+    /// Tells a node that it may read a root no more, when `change` takes its
+    /// last grant under the root and it is connected. The removal is stated
+    /// once it has heard: afterwards the hub tells it nothing.
+    fn part(&mut self, change: &AccessChange) -> Result<Option<(PublicKey, Root, u64)>, String> {
+        let (None, To::Node(peer)) = (change.access, &change.to) else {
+            return Ok(None);
+        };
+        if !self.net.is_joined() || !self.net.hub().connected().any(|key| key == *peer) {
+            return Ok(None);
+        }
+        let root = self.counting.counts.read().home(&change.root);
+        let Some(root @ Root::Thing(_)) = root else {
+            return Ok(None);
+        };
+        let holder = Holder::Node(NodeId::of_first_key(peer));
+        let scope = scope_of(change)?;
+        let hub = self.net.hub_mut();
+        let standing = hub.node().grants(&root).map_err(|e| e.to_string())?;
+        let mut held = standing.iter().filter(|(_, grant)| grant.holder == holder);
+        let is_last = held.clone().count() > 0
+            && held.all(|(_, grant)| same_scope(&grant.scope, &scope));
+        if !is_last {
+            return Ok(None);
+        }
+        let ask = self.offers.part(hub, peer, root).map_err(|e| e.to_string())?;
+        Ok(ask.map(|ask| (*peer, root, ask)))
+    }
+
+    /// Notes that a peer heard that it may read a root no more, or is gone.
+    fn heard_parting(&mut self, peer: &PublicKey, ask: Option<u64>) {
+        for parting in &mut self.parting {
+            if parting.peer == *peer && ask.is_none_or(|ask| ask == parting.ask) {
+                parting.is_heard = true;
+                self.soon = true;
             }
         }
     }
@@ -183,14 +273,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             To::Node(key) => Holder::Node(NodeId::of_first_key(&key)),
             To::Principal(principal) => Holder::Principal(principal),
         };
-        let scope = match &change.only {
-            None => Scope::Root,
-            Some(name) => {
-                let origin =
-                    item_origin(name).ok_or_else(|| format!("this build has no type {name}"))?;
-                Scope::Type(TypeName::new(origin.package, name, 0))
-            }
-        };
+        let scope = scope_of(change)?;
         let hub = self.net.hub_mut();
         let standing = hub
             .node()
@@ -371,6 +454,15 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.gate.net.set_health(health);
         Ok(())
     }
+}
+
+/// What a change of access is for: the whole root, or one type.
+fn scope_of(change: &AccessChange) -> Result<Scope, String> {
+    let Some(name) = &change.only else {
+        return Ok(Scope::Root);
+    };
+    let origin = item_origin(name).ok_or_else(|| format!("this build has no type {name}"))?;
+    Ok(Scope::Type(TypeName::new(origin.package, name, 0)))
 }
 
 fn same_scope(one: &Scope, two: &Scope) -> bool {

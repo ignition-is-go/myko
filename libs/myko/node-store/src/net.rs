@@ -248,3 +248,21 @@ impl Shared {
         self.rows.1.recv_timeout(wait).ok()
     }
 }
+
+/// How long the owner of a root waits for a peer to hear that it may read
+/// the root no more, before the statement that ends it is written, in
+/// milliseconds. 0 is no limit: it waits until the peer answers or its
+/// connection is gone.
+pub const PART_WAIT_ENV: &str = "MYKO_NETWORK_PART_WAIT_MS";
+
+/// What [`PART_WAIT_ENV`] is when it is not set.
+const PART_WAIT_MS: u64 = 2000;
+
+/// The limit that [`PART_WAIT_ENV`] sets. `None` is no limit.
+pub(crate) fn part_wait() -> Option<std::time::Duration> {
+    let millis = std::env::var(PART_WAIT_ENV)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(PART_WAIT_MS);
+    (millis > 0).then(|| std::time::Duration::from_millis(millis))
+}

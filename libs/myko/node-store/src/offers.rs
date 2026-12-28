@@ -124,6 +124,10 @@ pub struct Offers {
     about: BTreeMap<PublicKey, BTreeSet<Root>>,
     /// Whether what peers may read can have changed since they were told.
     is_due: bool,
+    /// The roots that a peer is told of no more, though it may still read
+    /// them: the statement that ends that is written once the peer has
+    /// heard.
+    parting: BTreeMap<PublicKey, BTreeSet<Root>>,
 }
 
 impl Offers {
@@ -160,6 +164,68 @@ impl Offers {
         self.told.remove(peer);
     }
 
+    /// What a peer is told that it may read now.
+    fn offer_for<J: Journal, S: Signer>(
+        &self,
+        hub: &Hub<J, S>,
+        peer: &PublicKey,
+    ) -> Result<Offer, JournalError> {
+        let parting = self.parting.get(peer);
+        let mut offer = Offer::new();
+        for root in hub.node().roots()?.into_iter().filter(is_thing) {
+            if parting.is_some_and(|parting| parting.contains(&root)) {
+                continue;
+            }
+            let parts: BTreeSet<_> = hub.node().readable(&root, peer)?.into_iter().collect();
+            if parts.iter().any(is_sent) {
+                offer.insert(root, parts);
+            }
+        }
+        Ok(offer)
+    }
+
+    /// Asks a peer to take the word that it may read `root` no more, before
+    /// the statement that ends it is written. A hub cuts a peer that may read
+    /// nothing and tells it nothing, so this is the last that the peer hears
+    /// of the root. Gives the number of the ask, whose answer says that the
+    /// peer heard, and `None` when the peer is not connected or takes no ask
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal failed.
+    pub fn part<J: Journal, S: Signer>(
+        &mut self,
+        hub: &mut Hub<J, S>,
+        peer: &PublicKey,
+        root: Root,
+    ) -> Result<Option<u64>, JournalError> {
+        if !hub.is_named(peer) {
+            return Ok(None);
+        }
+        self.parting.entry(*peer).or_default().insert(root);
+        let offer = self.offer_for(hub, peer)?;
+        let ask = hub.ask(peer, KIND, encode(&offer));
+        if ask.is_some() {
+            self.told.insert(*peer, offer);
+        } else {
+            self.parted(peer, &root);
+        }
+        Ok(ask)
+    }
+
+    /// Notes that the statement was written, or will not be. From now on
+    /// what the node holds says whether the peer may read the root.
+    pub fn parted(&mut self, peer: &PublicKey, root: &Root) {
+        if let Some(parting) = self.parting.get_mut(peer) {
+            parting.remove(root);
+            if parting.is_empty() {
+                self.parting.remove(peer);
+            }
+        }
+        self.is_due = true;
+    }
+
     /// Tells each connected peer of the settings what it may read, when that
     /// is other than what it was told.
     ///
@@ -174,15 +240,8 @@ impl Offers {
         if peers.is_empty() {
             return Ok(());
         }
-        let roots: Vec<_> = hub.node().roots()?.into_iter().filter(is_thing).collect();
         for peer in peers {
-            let mut offer = Offer::new();
-            for root in &roots {
-                let parts: BTreeSet<_> = hub.node().readable(root, &peer)?.into_iter().collect();
-                if parts.iter().any(is_sent) {
-                    offer.insert(*root, parts);
-                }
-            }
+            let offer = self.offer_for(hub, &peer)?;
             if self.told.get(&peer) == Some(&offer) {
                 continue;
             }

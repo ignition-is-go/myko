@@ -2826,6 +2826,8 @@ struct Worker<J: Journal> {
     access: Vec<(net::AccessChange, flume::Sender<Result<(), String>>)>,
     /// Who is answered once the commit under way is stored.
     access_asked: Vec<flume::Sender<Result<(), String>>>,
+    /// Removals of access that wait until the peer has heard of them.
+    parting: Vec<joined::Parting>,
     /// Whether the undo lists have to be read again once what waits is on the
     /// disk, because of what other nodes wrote.
     changes_lists: bool,
@@ -3081,6 +3083,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 reshown: BTreeSet::new(),
                 access: Vec::new(),
                 access_asked: Vec::new(),
+                parting: Vec::new(),
                 changes_lists: false,
                 places: Arc::clone(&places),
                 founded: HashMap::new(),
