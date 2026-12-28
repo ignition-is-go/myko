@@ -6,7 +6,12 @@
 //! that used to end in a ring of waits. A case that is not through by its time
 //! limit fails. Its threads are left as they are.
 
-#![allow(clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::similar_names
+)]
 
 use std::{
     cell::RefCell,

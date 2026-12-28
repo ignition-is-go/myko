@@ -118,7 +118,9 @@ impl Drop for PutOff {
     fn drop(&mut self) {
         let put_off = PUT_OFF.take();
         if !std::thread::panicking() {
-            put_off.into_iter().for_each(|work| work());
+            for work in put_off {
+                work();
+            }
         }
     }
 }
