@@ -36,7 +36,8 @@ pub fn built_now<Q: QueryHandler + Send + Sync + 'static>(
             server.registry.clone(),
             Some(server.clone()),
         )
-        .giving(&entity_type);
+        .giving(&entity_type)
+        .once();
         let built = Q::build_view(QueryBuildArgs {
             query: query.clone(),
             query_context: context.clone(),

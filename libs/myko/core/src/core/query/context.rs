@@ -52,6 +52,8 @@ pub struct QueryBuildContext {
     /// The stores that this build was given. A build that watches single
     /// rows of one does not hold it, so its answer does.
     judged: Arc<Mutex<Vec<Arc<EntityStore>>>>,
+    /// Whether what it builds is read once and dropped.
+    once: bool,
 }
 
 /// The stores as the caller of one query sees them.
@@ -72,7 +74,11 @@ impl QueryStores {
         if (ctx.output_judged && ctx.marks.stored()) || read.filtering(entity_type).is_none() {
             return ctx.registry.get_or_create(entity_type);
         }
-        let judged = super::readable::readable_store(entity_type, &read, &ctx.registry);
+        let judged = if ctx.once {
+            super::readable::readable_store_now(entity_type, &read, &ctx.registry)
+        } else {
+            super::readable::readable_store(entity_type, &read, &ctx.registry)
+        };
         let judged = Arc::new(judged.unwrap_or_default());
         ctx.judged
             .lock()
@@ -96,7 +102,16 @@ impl QueryBuildContext {
             marks: Arc::default(),
             output_judged: false,
             judged: Arc::default(),
+            once: false,
         }
+    }
+
+    /// This build, which is read once. Its stores are judged for it alone. One
+    /// that open answers use has a change when that is delivered, which can be
+    /// after the write returned.
+    pub(super) const fn once(mut self) -> Self {
+        self.once = true;
+        self
     }
 
     /// This build, which gives rows of `entity_type`.

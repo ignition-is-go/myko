@@ -342,6 +342,17 @@ pub(super) fn readable_store(
     }))
 }
 
+/// As [`readable_store`], judged now and for one build.
+pub(super) fn readable_store_now(
+    entity_type: &str,
+    read: &ReadAccess,
+    registry: &Arc<StoreRegistry>,
+) -> Option<EntityStore> {
+    let rows = ReadableRows::new(entity_type, read, registry)?;
+    let every = registry.get_or_create(entity_type).as_ref().clone().lock();
+    Some(registry.born_here(|| rows.of(&every)))
+}
+
 /// What a build made, without the rows that its caller may not have. For a
 /// type that `read` filters.
 ///

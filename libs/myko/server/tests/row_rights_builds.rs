@@ -1024,6 +1024,44 @@ where
         .collect()
 }
 
+/// The docs that the caller may read, as rows of a type that nothing
+/// protects.
+#[myko::myko_query(VrMid)]
+pub struct BrReadableNames {}
+impl QueryHandler for BrReadableNames {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let docs = ctx.query_context.registry().get_or_create("VrDoc");
+        Some(as_mids(&docs.as_ref().clone().lock()))
+    }
+}
+
+/// An open answer has the rows of its reader as far as they were delivered.
+/// A one-shot read beside it has them as they are stored.
+#[test]
+fn a_one_shot_read_does_not_wait_for_the_delivery_to_an_open_answer() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let open = reader.query_map_untyped(BrReadableNames {});
+    let names = || {
+        ctx.query_snapshot(BrReadableNames {}, reader.req.clone())
+            .into_iter()
+            .map(|row| row.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let within = myko::hyphae::batch(|| {
+        ctx.set(&doc("m1", "theirs", "m1")).unwrap();
+        names()
+    });
+    assert_eq!(within, ["m2"]);
+    assert_eq!(held(&open).into_keys().collect::<Vec<_>>(), ["m2"]);
+    assert_eq!(names(), ["m2"]);
+}
+
 /// A build over a report changed the rows that it picked. A one-shot read
 /// gives them as they are stored. It cannot tell such a row from one that was
 /// written after the report told of it.
