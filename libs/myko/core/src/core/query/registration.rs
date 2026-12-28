@@ -1749,9 +1749,18 @@ where
         }) {
             let built = hyphae::MapQuery::materialize(built);
             let marks = query_cell_ctx.marks().clone();
-            let judged =
-                super::readable::readable_output(built, entity_type, &read, &registry, marks);
-            return Ok(query_cell_ctx.with_its_stores(judged));
+            if read.filtering(entity_type).is_none() {
+                return Ok(query_cell_ctx.with_its_stores(built));
+            }
+            let stores = query_cell_ctx.take_stores();
+            return Ok(super::readable::readable_output(
+                &built,
+                entity_type,
+                &read,
+                &registry,
+                marks,
+                stores,
+            ));
         }
 
         let store: crate::store::EntityStore =

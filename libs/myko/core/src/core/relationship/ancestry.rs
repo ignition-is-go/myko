@@ -469,6 +469,14 @@ pub struct Placed {
     pub content: Arc<Content>,
 }
 
+impl Placed {
+    /// Whether this is the very row and place that `other` is, and not one
+    /// that only looks the same.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.row, &other.row) && Arc::ptr_eq(&self.content, &other.content)
+    }
+}
+
 /// Where the rows of one entity type sit, shared by every caller of one
 /// registry.
 ///
@@ -500,16 +508,16 @@ struct Pairs {
     taken_up: u64,
     /// Counts the rows found somewhere else than before, or gone.
     version: u64,
-    /// The last of them, each with the version that it made.
+    /// Those of them that were found since the last commit that had rows to
+    /// read began, each with the version that it made.
     moved: VecDeque<(u64, Arc<str>)>,
+    /// The version when that commit ended.
+    committed: u64,
     /// Counts the delivered changes after which a row of this type can read
     /// differently for a row of another type that names it: the row changed,
     /// or it can sit elsewhere.
     turns: u64,
 }
-
-/// How many moved rows are remembered. Who missed more looks at every row.
-const REMEMBERED: usize = 1024;
 
 #[derive(Default)]
 enum Pending {
@@ -526,7 +534,7 @@ pub enum Moved {
     None,
     /// Rows that sit somewhere else now, or are gone.
     Rows(Vec<Arc<str>>),
-    /// More than is remembered. Any row can be one of them.
+    /// A commit was missed. Any row can be one of them.
     Any,
 }
 
@@ -670,7 +678,9 @@ impl AncestryIndex {
 
     /// Read again the rows that the delivered changes can have moved, from
     /// `registry`, the one this index was made for. Safe on any thread and at
-    /// any time. What it finds moved is told by [`Self::moved_since`].
+    /// any time. What it finds moved is told by [`Self::moved_since`], until
+    /// the next commit that has rows to read begins. So whoever asks after
+    /// each commit is told of every row.
     pub fn commit(&self, registry: &StoreRegistry) {
         // Before the look at what is pending: whoever was woken by a change
         // that another thread has taken up waits here until that thread has
@@ -686,6 +696,10 @@ impl AncestryIndex {
             if matches!(pending, Pending::Nothing) {
                 return;
             }
+            let committed = state.committed;
+            while state.moved.front().is_some_and(|(at, _)| *at <= committed) {
+                state.moved.pop_front();
+            }
             // With the rows to read in one hold of the state: a pair that is
             // kept after this is from a read that is not older.
             state.taken_up = registry.begun();
@@ -698,6 +712,8 @@ impl AncestryIndex {
         for id in ids {
             let _ = self.current(registry, &id);
         }
+        let mut state = self.lock();
+        state.committed = state.version;
     }
 
     /// Row `id` and where it sits, as the stores of `registry` have it
@@ -707,29 +723,44 @@ impl AncestryIndex {
     /// read. Else the row is read again, so this is never behind the stores.
     #[must_use]
     pub fn current(&self, registry: &StoreRegistry, id: &Arc<str>) -> Option<Placed> {
+        self.current_at(registry, id).0
+    }
+
+    /// As [`Self::current`], with the stamp of the stores that have it so.
+    pub(crate) fn current_at(
+        &self,
+        registry: &StoreRegistry,
+        id: &Arc<str>,
+    ) -> (Option<Placed>, u64) {
         let now = registry.stamp();
         if let Some((kept, stamp)) = self.lock().by_id.get(id)
             && *stamp == now
         {
-            return Some(kept.clone());
+            return (Some(kept.clone()), now);
         }
-        let (found, stamp) = registry.placed(self.entity_type, id);
+        let (mut found, stamp) = registry.placed(self.entity_type, id);
         crate::store::hooks::reach(crate::store::hooks::Place::RowRead);
         let mut state = self.lock();
-        let (found, stamp) = if stamp < state.taken_up {
+        let mut stamp = stamp;
+        if stamp < state.taken_up {
             // The delivered changes were taken up after this read began. With
             // the state held nobody takes up more, so this read is the last.
-            registry.placed(self.entity_type, id)
-        } else {
-            (found, stamp)
-        };
-        let moved = match (state.by_id.get(id), &found) {
+            (found, stamp) = registry.placed(self.entity_type, id);
+        }
+        let moved = match (state.by_id.get(id), &mut found) {
             // Another thread read later than this one. Its pair is the one
             // to act on: the next change is told against what is kept, so
             // whoever acted on an older pair would never hear of the step
             // between the two.
-            (Some((later, kept)), _) if *kept > stamp => return Some(later.clone()),
-            (Some((old, _)), Some(new)) => old.content != new.content,
+            (Some((later, kept)), _) if *kept > stamp => return (Some(later.clone()), *kept),
+            (Some((old, _)), Some(new)) => {
+                let moved = old.content != new.content;
+                if !moved {
+                    // The same place goes on, and what was decided for it.
+                    new.content = old.content.clone();
+                }
+                moved
+            }
             (Some(_), None) => true,
             // Nobody was told where it sat.
             (None, _) => false,
@@ -742,12 +773,9 @@ impl AncestryIndex {
             state.version = state.version.wrapping_add(1);
             let version = state.version;
             state.moved.push_back((version, id.clone()));
-            if state.moved.len() > REMEMBERED {
-                state.moved.pop_front();
-            }
         }
         drop(state);
-        found
+        (found, stamp)
     }
 
     /// The rows found moved since the version `seen`, which moves to the
