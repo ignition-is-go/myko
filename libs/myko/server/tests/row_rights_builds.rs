@@ -971,7 +971,7 @@ fn a_one_shot_read_has_a_row_that_was_written_meanwhile() {
     let (_server, ctx, reader) = world();
     STORES.set(Some(ctx.clone()));
     let once: BTreeMap<_, _> = ctx
-        .query_snapshot(BrWrittenMeanwhile {}, reader.req.clone())
+        .query_snapshot(BrWrittenMeanwhile {}, reader.req)
         .into_iter()
         .map(|row| (row.id.to_string(), row.text.clone()))
         .collect();
