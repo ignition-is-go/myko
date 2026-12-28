@@ -1833,7 +1833,7 @@ impl MykoServerContext {
 
         // Observers run when the batch closes, so none of them runs, and
         // writes, while the row is held.
-        let existing = hyphae::batch(|| {
+        let existing = crate::store::order::batch(|| {
             let hands_over_first = self.hands_over_first(entity_type);
             let held = (hands_over_first || self.registry.shares_with_peers())
                 .then(|| self.registry.hold_row(entity_type, &id_arc));
@@ -3839,7 +3839,7 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(item.as_ref(), error))?;
         }
 
-        hyphae::batch(|| -> Result<(), PersistError> {
+        crate::store::order::batch(|| -> Result<(), PersistError> {
             let first = !handed.is_empty();
             let replaced = if origin.should_persist() {
                 self.row_before(&item, old.as_ref())
@@ -4087,7 +4087,7 @@ impl MykoServerContext {
                 self.apply_effects_here(group, change, origin, true)
             })
         };
-        hyphae::batch(|| -> Result<(), PersistError> {
+        crate::store::order::batch(|| -> Result<(), PersistError> {
             let first = |item: &Arc<dyn AnyItem>| {
                 origin.should_persist() && self.hands_over_first(item.entity_type())
             };
@@ -4402,7 +4402,7 @@ impl MykoServerContext {
                 self.apply_effects_here(upserts, MEventType::SET, origin, true)
             })
         };
-        hyphae::batch(|| -> Result<(), PersistError> {
+        crate::store::order::batch(|| -> Result<(), PersistError> {
             let first = |item: &Arc<dyn AnyItem>| {
                 !prepersisted
                     && origin.should_persist()

@@ -242,7 +242,7 @@ impl HistoryWindow {
             return;
         };
         // So two looks answer in the order in which they judged.
-        crate::hyphae::batch(move || {
+        crate::store::order::batch(move || {
             if let Some(answer) = state.answer(&self.reader) {
                 out.set(Arc::new(answer));
             }

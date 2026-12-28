@@ -175,9 +175,9 @@ impl Drop for PutOff {
 /// the thread of a partition, not for whoever delivers root's writes, not for
 /// the turn of a partition's queue. Each of them can make a write that wants
 /// the gate, and a holder that wants it alone keeps every new holder out, so
-/// one wait under the gate closes a ring. The holder takes only the locks
-/// that come after the gate in the one order of
-/// [`StoreRegistry::hold_rows`](super::StoreRegistry::hold_rows).
+/// one wait under the gate closes a ring. The holder takes only the places
+/// that come after the gate in the one order, [`Place`](super::order::Place).
+/// A debug build panics when a holder waits, see [`super::order`].
 ///
 /// So a wait comes before the gate is taken or after it is given back:
 /// [`Self::after`] keeps it until then. Each wait has its place before the

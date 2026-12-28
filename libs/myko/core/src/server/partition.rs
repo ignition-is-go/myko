@@ -988,7 +988,7 @@ pub(crate) struct Partition {
     sequencer: Sequencer,
     /// What each service started here returned, by service, held until the
     /// service stops or this partition is dropped.
-    services: Mutex<HashMap<u64, Box<dyn std::any::Any + Send>>>,
+    services: Ordered<Mutex<HashMap<u64, Box<dyn std::any::Any + Send>>>>,
     /// Set once something an admitted write derived here was refused.
     failure: std::sync::OnceLock<PersistError>,
     recovery: Arc<Recovery>,
@@ -1059,7 +1059,7 @@ impl Partition {
             sent: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             sequencer: Sequencer::default(),
-            services: Mutex::new(HashMap::new()),
+            services: Ordered::new(Place::Short, Mutex::new(HashMap::new())),
             failure: std::sync::OnceLock::new(),
             recovery,
             _relay: relay,
@@ -1426,7 +1426,7 @@ impl Partition {
         let ticket = self.queue(Box::new(move || {
             // Its services stop on its own worker, while its domain still
             // runs what their drops write.
-            let services = std::mem::take(&mut *partition.services.lock());
+            let services = std::mem::take(&mut *partition.services.take(Mutex::lock));
             drop(services);
             // Root can hand over the last writes together with this job. What
             // they changed is delivered once the job is done, and a closed
@@ -1573,21 +1573,21 @@ pub(crate) struct Partitions {
     in_graphs: HashSet<&'static str>,
     /// Every partition still alive, closing ones included, for a one-shot
     /// read on root made from inside one of their waves.
-    alive: Mutex<Vec<Weak<Partition>>>,
+    alive: Ordered<Mutex<Vec<Weak<Partition>>>>,
     placements: HashMap<&'static str, Placements>,
     /// Serializes opening, closing and re-routing, see [`Self::rearrange`]. A
     /// reversal holds it, and can open and close partitions itself.
     topology: Ordered<ReentrantMutex<()>>,
     /// What a reversal that is being applied does in each partition, until
     /// it is queued there.
-    reversing: Mutex<BTreeMap<PartitionKey, Job>>,
+    reversing: Ordered<Mutex<BTreeMap<PartitionKey, Job>>>,
     /// These partitions, for a write that lands after the call that sent it.
     this: Weak<Self>,
     /// Live client subscriptions, while the hook reads shared data.
-    watches: Mutex<HashMap<u64, Watched>>,
+    watches: Ordered<Mutex<HashMap<u64, Watched>>>,
     next_watch: AtomicU64,
     /// Services started in every open partition, by id.
-    services: Mutex<BTreeMap<u64, Starter>>,
+    services: Ordered<Mutex<BTreeMap<u64, Starter>>>,
     next_service: AtomicU64,
 }
 
@@ -1656,7 +1656,7 @@ pub struct SubscriptionWatch {
 impl Drop for SubscriptionWatch {
     fn drop(&mut self) {
         if let Some(partitions) = self.partitions.upgrade() {
-            drop(partitions.watches.lock().remove(&self.id));
+            drop(partitions.watches.take(Mutex::lock).remove(&self.id));
         }
     }
 }
@@ -1711,14 +1711,14 @@ impl Partitions {
             open: DashMap::with_hasher(ahash::RandomState::new()),
             waiting: Waiting::default(),
             in_graphs,
-            alive: Mutex::new(Vec::new()),
+            alive: Ordered::new(Place::Short, Mutex::new(Vec::new())),
             placements,
             topology: Ordered::new(Place::Topology, ReentrantMutex::new(())),
-            reversing: Mutex::default(),
+            reversing: Ordered::new(Place::Short, Mutex::default()),
             this: partitions.clone(),
-            watches: Mutex::new(HashMap::new()),
+            watches: Ordered::new(Place::Watches, Mutex::new(HashMap::new())),
             next_watch: AtomicU64::new(0),
-            services: Mutex::new(BTreeMap::new()),
+            services: Ordered::new(Place::Services, Mutex::new(BTreeMap::new())),
             next_service: AtomicU64::new(0),
         });
         Self::supervise(&partitions);
@@ -1771,7 +1771,7 @@ impl Partitions {
             opened: Opened::Span(view_id, keys),
             moved,
         };
-        let mut watches = self.watches.lock();
+        let mut watches = self.watches.take(Mutex::lock);
         // Asked again under the lock: a write, open or close since it was
         // built either shows here or reaches it after this.
         self.place_again(&mut watch);
@@ -1826,7 +1826,7 @@ impl Partitions {
         };
         // Asked again under the lock: a write since the subscription opened
         // either shows here or places it again after this.
-        let mut watches = self.watches.lock();
+        let mut watches = self.watches.take(Mutex::lock);
         self.place_again(&mut watch);
         // A close that removed its partition before this lock was taken has
         // already moved the subscriptions it saw; one after it sees this one.
@@ -1863,7 +1863,7 @@ impl Partitions {
             opened: Opened::Everywhere,
             moved,
         };
-        let mut watches = self.watches.lock();
+        let mut watches = self.watches.take(Mutex::lock);
         // Asked again under the lock: a write, open or close since it was
         // built either shows here or reaches it after this.
         self.place_again(&mut watch);
@@ -1888,7 +1888,7 @@ impl Partitions {
     /// Move every subscription open in the closing partition `key`: it is
     /// opened again where its hook now places it, or refused there.
     fn unplace_subscriptions(&self, key: &PartitionKey) {
-        for watch in self.watches.lock().values_mut() {
+        for watch in self.watches.take(Mutex::lock).values_mut() {
             match &mut watch.opened {
                 Opened::At(current) if current.as_ref() == Some(key) => {
                     *current = None;
@@ -1914,7 +1914,7 @@ impl Partitions {
     /// partitioned row the hook reads, written in a partition, can place
     /// one that named a row not there yet.
     pub(crate) fn place_unplaced(&self) {
-        for watch in self.watches.lock().values_mut() {
+        for watch in self.watches.take(Mutex::lock).values_mut() {
             if matches!(watch.opened, Opened::At(None) | Opened::Everywhere) {
                 self.place_again(watch);
             }
@@ -1955,7 +1955,7 @@ impl Partitions {
     pub(crate) fn propagating(&self) -> Option<MykoServerContext> {
         let wave = Domain::propagating().filter(|domain| !domain.is_root())?;
         self.alive
-            .lock()
+            .take(Mutex::lock)
             .iter()
             .filter_map(Weak::upgrade)
             .find(|partition| partition.domain == wave)
@@ -2171,7 +2171,7 @@ impl Partitions {
         }
         let partition = Partition::open(self, key.clone());
         {
-            let mut alive = self.alive.lock();
+            let mut alive = self.alive.take(Mutex::lock);
             alive.retain(|member| member.strong_count() > 0);
             alive.push(Arc::downgrade(&partition));
         }
@@ -2198,13 +2198,13 @@ impl Partitions {
             }
         }
         self.open.insert(key, Arc::clone(&partition));
-        for (id, starter) in self.services.lock().iter() {
+        for (id, starter) in self.services.take(Mutex::lock).iter() {
             queued.push(self.start_service(&partition, *id, Arc::clone(starter)));
         }
         for entity_type in self.placements.keys() {
             queued.push(self.reroute_rows(entity_type, None, None));
         }
-        for watch in self.watches.lock().values() {
+        for watch in self.watches.take(Mutex::lock).values() {
             let covers = match &watch.opened {
                 Opened::Span(_, keys) => keys.contains(&partition.key),
                 Opened::Everywhere => true,
@@ -2222,7 +2222,9 @@ impl Partitions {
     pub(crate) fn run_in_each(self: &Arc<Self>, starter: &Starter) -> PartitionServices {
         let id = self.next_service.fetch_add(1, Ordering::Relaxed);
         self.rearrange(|queued| {
-            self.services.lock().insert(id, Arc::clone(starter));
+            self.services
+                .take(Mutex::lock)
+                .insert(id, Arc::clone(starter));
             for partition in self.all() {
                 queued.push(self.start_service(&partition, id, Arc::clone(starter)));
             }
@@ -2248,9 +2250,9 @@ impl Partitions {
             let Some(partitions) = partitions.upgrade() else {
                 return;
             };
-            let registered = partitions.services.lock();
+            let registered = partitions.services.take(Mutex::lock);
             if registered.contains_key(&id) {
-                partition.services.lock().insert(id, service);
+                partition.services.take(Mutex::lock).insert(id, service);
                 drop(registered);
             } else {
                 drop(registered);
@@ -2261,12 +2263,12 @@ impl Partitions {
     }
 
     fn stop_service(&self, id: u64) {
-        let mut registered = self.services.lock();
+        let mut registered = self.services.take(Mutex::lock);
         registered.remove(&id);
         let stopped: Vec<_> = self
             .all()
             .iter()
-            .filter_map(|partition| partition.services.lock().remove(&id))
+            .filter_map(|partition| partition.services.take(Mutex::lock).remove(&id))
             .collect();
         drop(registered);
         drop(stopped);
@@ -2892,7 +2894,7 @@ impl Partitions {
             }
             // A reversal's rows come first, so what the shared write derives
             // here finds them.
-            let reversal = self.reversing.lock().remove(&partition.key);
+            let reversal = self.reversing.take(Mutex::lock).remove(&partition.key);
             if let Some(reversal) = reversal {
                 partition.queue(reversal);
             }
@@ -2974,7 +2976,7 @@ impl Partitions {
                 .values()
                 .any(|span| span.inputs.contains(&entity_type))
         {
-            let mut watches = self.watches.lock();
+            let mut watches = self.watches.take(Mutex::lock);
             for watch in watches.values_mut() {
                 self.place_again(watch);
             }
@@ -3118,6 +3120,47 @@ mod tests {
             assert!(!ran.load(Ordering::Acquire));
         });
         assert!(ran.load(Ordering::Acquire));
+    }
+
+    /// What a holder of the gate queued has its event already. So it is
+    /// applied when the gate is given back, also when a subscriber of root
+    /// panics in the delivery of that hold.
+    #[test]
+    fn what_a_holder_of_the_gate_queued_runs_after_a_panic_in_its_delivery() {
+        use std::sync::atomic::AtomicBool;
+
+        use hyphae::{Mutable as _, Watchable as _};
+
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let partition = partitions.open(PartitionKey::new("a"));
+        let ran = Arc::new(AtomicBool::new(false));
+        let cell = hyphae::Cell::new(0_u64);
+        let _guard = cell.subscribe(|value| {
+            if let hyphae::Signal::Value(value) = value {
+                assert!(**value == 0, "a subscriber fails");
+            }
+        });
+        let held = || {
+            root.registry.coordinate_exclusive(|| {
+                cell.set(1);
+                let job = {
+                    let ran = Arc::clone(&ran);
+                    move || ran.store(true, Ordering::Release)
+                };
+                let ticket = partition.sequence(job);
+                partition.settle(ticket);
+            });
+        };
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(held));
+        assert!(
+            ended.is_err(),
+            "the panic of the subscriber reaches the caller"
+        );
+        assert!(
+            ran.load(Ordering::Acquire),
+            "what was queued ran all the same"
+        );
     }
 
     /// A queued job runs on the thread of whoever comes next. What it writes

@@ -2236,7 +2236,7 @@ mod belongs_to_source_index_tests {
         store.insert(id, item);
         wait_until("2 rows from the index", || snapshot() == Some(2));
 
-        hyphae::batch(|| {
+        crate::store::order::batch(|| {
             let (id, item) = child("child-3", "parent-1");
             store.insert(id, item);
             assert_eq!(

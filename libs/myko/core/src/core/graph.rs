@@ -1169,9 +1169,10 @@ fn apply_related_edge_diff<E, F>(
 /// since the output keeps the order of its rows from when they are stored.
 ///
 /// Reentrant, as a new subscription calls back at once on this thread.
-fn in_turn<T>(dispatch: &parking_lot::ReentrantMutex<()>, write: impl FnOnce() -> T) -> T {
-    let turn = dispatch.lock();
-    hyphae::batch(move || {
+#[track_caller]
+fn in_turn<T>(dispatch: &WatchTurn, write: impl FnOnce() -> T) -> T {
+    let turn = dispatch.take(parking_lot::ReentrantMutex::lock);
+    crate::store::order::batch(move || {
         let written = write();
         drop(turn);
         written
@@ -1180,7 +1181,7 @@ fn in_turn<T>(dispatch: &parking_lot::ReentrantMutex<()>, write: impl FnOnce() -
 
 fn install_related_target_subscription(
     state: &Arc<Mutex<RelatedEntityWatchState>>,
-    dispatch: &Arc<parking_lot::ReentrantMutex<()>>,
+    dispatch: &Arc<WatchTurn>,
     output: hyphae::WeakCellMap<Arc<str>, Arc<dyn AnyItem>>,
     store: &crate::store::EntityStore,
     target_id: &Arc<str>,
@@ -1303,7 +1304,7 @@ fn apply_related_output_actions(
 
 fn install_bulk_target_subscription(
     state: &Arc<Mutex<RelatedEntityWatchState>>,
-    dispatch: &Arc<parking_lot::ReentrantMutex<()>>,
+    dispatch: &Arc<WatchTurn>,
     output: &hyphae::WeakCellMap<Arc<str>, Arc<dyn AnyItem>>,
     store: &crate::store::EntityStore,
 ) {
@@ -1384,7 +1385,10 @@ where
 {
     let output = hyphae::CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
     let state = Arc::new(Mutex::new(RelatedEntityWatchState::default()));
-    let dispatch = Arc::new(parking_lot::ReentrantMutex::new(()));
+    let dispatch = Arc::new(WatchTurn::new(
+        crate::store::order::Place::Watch,
+        parking_lot::ReentrantMutex::new(()),
+    ));
     let target_store = registry.get_or_create(T::Entity::ENTITY_NAME_STATIC);
     let state_for_edges = state;
     let output_for_edges = output.downgrade();
@@ -2084,6 +2088,8 @@ type GraphWatchMap = hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>>;
 type GraphWatchDiff = hyphae::MapDiff<Arc<str>, Arc<dyn AnyItem>>;
 type GraphWatchChange = (Option<Arc<dyn AnyItem>>, Option<Arc<dyn AnyItem>>);
 type GraphWatchCallback = dyn Fn(&GraphWatchDiff) + Send + Sync;
+/// The turn of the callbacks of one related watch.
+type WatchTurn = crate::store::order::Ordered<parking_lot::ReentrantMutex<()>>;
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum GraphWatchRoute {
@@ -3707,7 +3713,7 @@ impl GraphIndex {
                 return;
             };
             let authority = graph.lock_authority();
-            hyphae::batch(|| {
+            crate::store::order::batch(|| {
                 let mut current = selection
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);

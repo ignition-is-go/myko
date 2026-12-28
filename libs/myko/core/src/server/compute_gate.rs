@@ -87,6 +87,10 @@ impl ComputeGates {
     pub fn enter(&self, key: &str) -> Option<Building<'_>> {
         let key = (self.scope.clone(), Arc::from(key));
         let this = thread::current().id();
+        if !delivers() {
+            // It waits when another thread builds the same answer.
+            crate::store::order::wait(crate::store::order::Place::Answer);
+        }
         let mut state = self.shared.state.lock();
         while state.building.contains_key(&key) {
             if delivers() || state.needs(&key, this) {

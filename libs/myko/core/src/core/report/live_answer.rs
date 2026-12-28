@@ -58,7 +58,7 @@ where
         }
         shown.begun = begun;
         // So two of them go out in the order in which they were begun.
-        hyphae::batch(move || {
+        crate::store::order::batch(move || {
             if out.get() != answer {
                 out.set(answer);
             }

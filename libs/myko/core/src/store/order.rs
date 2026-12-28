@@ -25,6 +25,11 @@ use std::ops::{Deref, DerefMut};
 /// from [`Place::AccessGate`] on, so the waiter holds none of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
+    /// The wait for an answer that another thread builds. That thread can
+    /// wait at any place below, so whoever waits for it holds nothing. A
+    /// build that waits for a build of the waiter is found by the gates
+    /// themselves, see `server/compute_gate.rs`.
+    Answer,
     /// The wait for the thread of a partition until it has applied what was
     /// sent to it, and the wait for a write that a writer did not wait for.
     Room,
@@ -37,7 +42,8 @@ pub enum Place {
     Delivery,
     /// The wait for a disk or a database.
     Disk,
-    /// The edits of the policy of a server, one at a time.
+    /// The edits of the policy of a server, one at a time, and then the
+    /// commit of one to its storage.
     Policy,
     /// The access gate, one for a server.
     AccessGate,
@@ -48,6 +54,10 @@ pub enum Place {
     /// The topology of the partitions, when a shared write opens or closes
     /// one or moves rows between them.
     Topology,
+    /// The list of the services that run in each partition.
+    Services,
+    /// The subscriptions that follow where a hook places them.
+    Watches,
     /// Whether a partition still admits writes. A close takes it alone and
     /// waits for the writes that were let in. A write only reads it, and a
     /// reader waits for nobody who waits.
@@ -67,7 +77,9 @@ pub enum Place {
     /// The step, around the calls that change the stores.
     Step,
     /// What is short and takes nothing else: the writes on their way to a
-    /// partition, its queue, the state of its sequencer.
+    /// partition, its queue, the state of its sequencer, its services, the
+    /// partitions that are alive, the rows that wait for one, a writer's
+    /// pending writes.
     Short,
 }
 
@@ -87,7 +99,7 @@ enum Rule {
 impl Place {
     const fn rule(self) -> Rule {
         match self {
-            Self::PartitionTransactions | Self::Rows => Rule::Rising,
+            Self::Policy | Self::PartitionTransactions | Self::Rows => Rule::Rising,
             Self::Topology | Self::Stripes | Self::Watch => Rule::Again,
             _ => Rule::One,
         }
@@ -111,6 +123,33 @@ mod held {
     thread_local! {
         /// What this thread holds, and the number of its next mark.
         static HELD: RefCell<(Vec<Mark>, u64)> = const { RefCell::new((Vec::new(), 0)) };
+        /// The mark of root's delivery, while this thread runs a callback of
+        /// it and has taken a place there.
+        static DELIVERS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A callback of root's delivery holds [`Place::Delivery`], on the thread
+    /// that closed the batch and on a thread of the pool alike. Nobody tells
+    /// when a delivery begins, so it is marked when a callback first takes a
+    /// place, against what the thread held before. A lock that is held
+    /// while a bare write is delivered is found so. A process knows that it
+    /// delivers once it has a partition, so a server without one is checked
+    /// at [`super::batch`] alone.
+    fn see_delivery(at: &'static Location<'static>) {
+        let delivers = hyphae::scheduler::Domain::propagating().is_some_and(|wave| wave.is_root());
+        let marked = DELIVERS.try_with(std::cell::Cell::get).ok().flatten();
+        match (delivers, marked) {
+            (true, None) => {
+                check_against(Place::Delivery, 0, at);
+                let id = push(Place::Delivery, 0, at);
+                let _ended = DELIVERS.try_with(|mark| mark.set(Some(id)));
+            }
+            (false, Some(id)) => {
+                pop(id);
+                let _ended = DELIVERS.try_with(|mark| mark.set(None));
+            }
+            (true, Some(_)) | (false, None) => {}
+        }
     }
 
     /// The first held place that `place` must not follow.
@@ -134,6 +173,19 @@ mod held {
         if std::thread::panicking() {
             return;
         }
+        see_delivery(at);
+        check_against(place, nth, at);
+    }
+
+    /// Marks `place` as held without a check of its own, see [`super::hold`].
+    pub(super) fn hold(place: Place, at: &'static Location<'static>) -> u64 {
+        if !std::thread::panicking() {
+            see_delivery(at);
+        }
+        push(place, 0, at)
+    }
+
+    fn check_against(place: Place, nth: usize, at: &'static Location<'static>) {
         let found = HELD
             .try_with(|held| against(&held.borrow().0, place, nth))
             .ok()
@@ -250,7 +302,7 @@ pub fn hold(place: Place) -> Taken {
     #[cfg(any(debug_assertions, feature = "order-check"))]
     {
         Taken {
-            id: held::push(place, 0, std::panic::Location::caller()),
+            id: held::hold(place, std::panic::Location::caller()),
             _here: std::marker::PhantomData,
         }
     }
@@ -377,6 +429,34 @@ impl<L> Ordered<L> {
             guard: how(&self.lock),
             _taken: taken,
         }
+    }
+
+    /// Takes the lock with `how`, which can wait and can fail. Nothing is held
+    /// when it fails.
+    ///
+    /// # Errors
+    /// What `how` gives.
+    #[inline]
+    #[track_caller]
+    #[cfg_attr(
+        not(any(debug_assertions, feature = "order-check")),
+        allow(unused_variables, reason = "a release build keeps nothing")
+    )]
+    pub fn take_or<'a, G, E>(
+        &'a self,
+        nth: usize,
+        how: impl FnOnce(&'a L) -> Result<G, E>,
+    ) -> Result<Kept<G>, E> {
+        #[cfg(any(debug_assertions, feature = "order-check"))]
+        let taken = take_nth(self.place, nth);
+        #[cfg(not(any(debug_assertions, feature = "order-check")))]
+        let taken = Taken {
+            _here: std::marker::PhantomData,
+        };
+        Ok(Kept {
+            guard: how(&self.lock)?,
+            _taken: taken,
+        })
     }
 
     /// Tries the lock with `how`, which does not wait.
@@ -512,6 +592,32 @@ mod tests {
         let said = stops(|| batch(|| ())).unwrap_or_default();
         assert!(said.contains("Delivery is taken at"), "{said}");
         drop(held);
+    }
+
+    #[test]
+    fn a_callback_of_roots_delivery_holds_the_delivery() {
+        use hyphae::{Mutable as _, Watchable as _, scheduler::Domain};
+
+        // A thread knows that it delivers once there is a second domain.
+        let _partition = Domain::child();
+        let cell = hyphae::Cell::new(0_u64);
+        let _guard = cell.subscribe(|_| {
+            // Any place after the delivery.
+            drop(take(Place::Rows));
+            // A wait for a partition is not one.
+            if Domain::propagating().is_some() {
+                assert!(stops(|| wait(Place::Room)).is_some());
+            }
+        });
+        cell.set(1);
+        // The delivery is over, and so is its mark.
+        wait(Place::Room);
+        // A bare write is delivered where it is made. A lock that is held
+        // there is held by the delivery.
+        let gate = take(Place::AccessGate);
+        let said = stops(|| cell.set(2)).unwrap_or_default();
+        assert!(said.contains("Delivery is taken at"), "{said}");
+        drop(gate);
     }
 
     #[test]

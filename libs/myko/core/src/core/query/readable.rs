@@ -566,7 +566,7 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
             return;
         }
         // Holds back who reads `out` until the state is let go.
-        hyphae::batch(move || {
+        crate::store::order::batch(move || {
             let mut diffs = Vec::new();
             for id in ids {
                 let before = out.get_value(&id);

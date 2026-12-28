@@ -12,7 +12,9 @@ use std::{
     sync::Arc,
 };
 
-use super::{Item, LiveRows, MykoServerContext, Partition, PartitionKey, Partitions, Route, Write};
+use super::{
+    Item, LiveRows, Mutex, MykoServerContext, Partition, PartitionKey, Partitions, Route, Write,
+};
 use crate::{
     graph::EdgeApplyMode,
     request::RequestContext,
@@ -253,7 +255,7 @@ impl Partitions {
                 .into_iter()
                 .map(|item| (item.entity_type(), item.id()))
                 .collect();
-            let mut jobs = self.reversing.lock();
+            let mut jobs = self.reversing.take(Mutex::lock);
             for (key, mut part) in keyed {
                 for items in [
                     &mut part.rows.upserts,
@@ -273,7 +275,7 @@ impl Partitions {
     /// Queue what the reversal still has to do in partitions. One that the
     /// shared rows closed has nothing left to do it in.
     fn queue_reversal(&self) {
-        let jobs = std::mem::take(&mut *self.reversing.lock());
+        let jobs = std::mem::take(&mut *self.reversing.take(Mutex::lock));
         for (key, job) in jobs {
             if let Some(partition) = self.get(&key) {
                 partition.follow(job);

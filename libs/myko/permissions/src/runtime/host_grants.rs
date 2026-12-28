@@ -165,7 +165,11 @@ impl Permissions {
                 wanted.push(scope.clone());
             }
         }
-        let gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        let gate = self
+            .0
+            .gate
+            .take_or(0, std::sync::Mutex::lock)
+            .map_err(|_| PermissionError::Detached)?;
         super::exclusively(gate, || {
             self.set_host_grant_gated(resource, subject, &wanted, reason)
         })

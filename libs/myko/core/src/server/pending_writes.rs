@@ -15,6 +15,8 @@ use std::{cell::RefCell, sync::Arc};
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::store::order::{Ordered, Place};
+
 type Waiter = Box<dyn FnOnce() + Send>;
 
 thread_local! {
@@ -23,16 +25,25 @@ thread_local! {
 
 /// Released once its write has been applied, or discarded with its
 /// partition's queue.
-#[derive(Default)]
 struct Latch {
     /// `None` once released.
-    waiters: Mutex<Option<Vec<Waiter>>>,
+    waiters: Ordered<Mutex<Option<Vec<Waiter>>>>,
     released: Condvar,
+}
+
+impl Default for Latch {
+    /// One that is released.
+    fn default() -> Self {
+        Self {
+            waiters: Ordered::new(Place::Short, Mutex::new(None)),
+            released: Condvar::new(),
+        }
+    }
 }
 
 impl Latch {
     fn release(&self) {
-        let waiters = self.waiters.lock().take();
+        let waiters = self.waiters.take(Mutex::lock).take();
         self.released.notify_all();
         for waiter in waiters.into_iter().flatten() {
             waiter();
@@ -61,7 +72,7 @@ pub fn record() -> Option<Applied> {
         let mut captured = captured.borrow_mut();
         let latches = captured.as_mut()?;
         let latch = Arc::new(Latch {
-            waiters: Mutex::new(Some(Vec::new())),
+            waiters: Ordered::new(Place::Short, Mutex::new(Some(Vec::new()))),
             released: Condvar::new(),
         });
         latches.push(Arc::clone(&latch));
@@ -103,7 +114,8 @@ impl PendingWrites {
     }
 
     fn prune(&mut self) {
-        self.latches.retain(|latch| latch.waiters.lock().is_some());
+        self.latches
+            .retain(|latch| latch.waiters.take(Mutex::lock).is_some());
     }
 
     /// Whether every write is known to be applied.
@@ -111,7 +123,7 @@ impl PendingWrites {
     pub fn is_empty(&self) -> bool {
         self.latches
             .iter()
-            .all(|latch| latch.waiters.lock().is_none())
+            .all(|latch| latch.waiters.take(Mutex::lock).is_none())
     }
 
     /// Add `other`'s writes, forgetting those already applied.
@@ -125,7 +137,7 @@ impl PendingWrites {
     pub fn when_applied(&self, then: impl FnOnce() + Send + 'static) {
         let then: Waiter = Box::new(then);
         for latch in &self.latches {
-            let mut waiters = latch.waiters.lock();
+            let mut waiters = latch.waiters.take(Mutex::lock);
             if let Some(waiters) = waiters.as_mut() {
                 let rest = self.clone();
                 waiters.push(Box::new(move || rest.when_applied(then)));
@@ -137,11 +149,11 @@ impl PendingWrites {
 
     /// Block until every write is applied.
     pub fn wait(&self) {
-        crate::store::order::wait(crate::store::order::Place::Room);
+        crate::store::order::wait(Place::Room);
         for latch in &self.latches {
-            let mut waiters = latch.waiters.lock();
+            let mut waiters = latch.waiters.take(Mutex::lock);
             while waiters.is_some() {
-                latch.released.wait(&mut waiters);
+                waiters.let_go(|waiters| latch.released.wait(waiters));
             }
         }
     }

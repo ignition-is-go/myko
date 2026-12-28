@@ -19,7 +19,10 @@ use myko::{
     request::RequestContext,
     search::EntitySearch,
     server::{MykoServerContext, history_storage_types},
-    store::StoreRegistry,
+    store::{
+        StoreRegistry,
+        order::{Kept, Ordered, Place},
+    },
 };
 use myko_auth::{
     Access, AccessPolicy, AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer,
@@ -65,7 +68,7 @@ pub struct Permissions(Arc<Inner>);
 struct Inner {
     storage: Arc<dyn PermissionStorage>,
     mode: CredentialScopeMode,
-    gate: Mutex<()>,
+    gate: Ordered<Mutex<()>>,
     state: RwLock<PolicyState>,
     context: Mutex<Option<Arc<MykoServerContext>>>,
     watcher_started: AtomicBool,
@@ -143,8 +146,9 @@ pub struct PermissionEdit {
 /// Runs `edit`, and lets go of `gate` before what it wrote is delivered. What
 /// is delivered can edit the policy too, here or on a thread that this one
 /// waits for.
-pub fn exclusively<T>(gate: MutexGuard<'_, ()>, edit: impl FnOnce() -> T) -> T {
-    hyphae::batch(move || {
+#[track_caller]
+pub fn exclusively<T>(gate: Kept<MutexGuard<'_, ()>>, edit: impl FnOnce() -> T) -> T {
+    myko::store::order::batch(move || {
         let edited = edit();
         drop(gate);
         edited
@@ -173,7 +177,11 @@ impl Permissions {
     }
 
     fn import(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
-        let gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        let gate = self
+            .0
+            .gate
+            .take_or(0, Mutex::lock)
+            .map_err(|_| PermissionError::Detached)?;
         exclusively(gate, || self.import_gated(source))
     }
 
@@ -213,7 +221,7 @@ impl Permissions {
         Self(Arc::new(Inner {
             storage,
             mode,
-            gate: Mutex::new(()),
+            gate: Ordered::new(Place::Policy, Mutex::new(())),
             state: RwLock::new(PolicyState::default()),
             context: Mutex::new(None),
             watcher_started: AtomicBool::new(false),
@@ -365,7 +373,11 @@ impl Permissions {
         if !is_discovered(identity) {
             return Ok(());
         }
-        let gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        let gate = self
+            .0
+            .gate
+            .take_or(0, Mutex::lock)
+            .map_err(|_| PermissionError::Detached)?;
         exclusively(gate, || self.record_identity(identity))
     }
 
@@ -429,7 +441,11 @@ impl Permissions {
         reason = "one attaches at a time, until the policy is read"
     )]
     pub fn attach(&self, context: Arc<MykoServerContext>) -> PermissionResult<()> {
-        let gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
+        let gate = self
+            .0
+            .gate
+            .try_hold(|gate| gate.try_lock().ok())
+            .ok_or(PermissionError::Busy)?;
         let mut attached = self
             .0
             .context
@@ -500,7 +516,7 @@ impl Permissions {
     /// # Errors
     /// Returns an error when storage or the persisted document is invalid. Authorization then denies access.
     pub fn refresh(&self) -> PermissionResult<()> {
-        let Ok(gate) = self.0.gate.try_lock() else {
+        let Some(gate) = self.0.gate.try_hold(|gate| gate.try_lock().ok()) else {
             return Ok(());
         };
         exclusively(gate, || self.refresh_locked())
@@ -585,7 +601,7 @@ impl Permissions {
             state.error = None;
             state.epoch = state.epoch.wrapping_add(1);
         }
-        hyphae::batch(|| {
+        myko::store::order::batch(|| {
             let document = snapshot.as_ref().map(|snapshot| &snapshot.document);
             project::<PermissionPrincipal>(
                 &context,
@@ -723,7 +739,11 @@ impl Permissions {
         arguments: &Value,
         edit: PermissionEdit,
     ) -> PermissionResult<PermissionChangeResult> {
-        let gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
+        let gate = self
+            .0
+            .gate
+            .try_hold(|gate| gate.try_lock().ok())
+            .ok_or(PermissionError::Busy)?;
         exclusively(gate, || {
             self.apply_gated(request, operation, arguments, edit)
         })

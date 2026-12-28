@@ -10,8 +10,8 @@ use std::{
 };
 
 use super::{
-    Arc, BTreeMap, EdgeApplyMode, Item, MEventType, Mutex, Opened, Ordering, Origin, Partition,
-    PartitionKey, Partitions, Placement, Queued, ReentrantMutex, Route, RwLock,
+    Arc, BTreeMap, EdgeApplyMode, Item, MEventType, Mutex, Opened, Ordered, Ordering, Origin,
+    Partition, PartitionKey, Partitions, Place, Placement, Queued, ReentrantMutex, Route, RwLock,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -32,8 +32,8 @@ pub struct PartitionRecovery {
 }
 
 pub(super) struct Recovery {
-    rows: Mutex<BTreeMap<(&'static str, Arc<str>), Item>>,
-    state: Mutex<RetryState>,
+    rows: Ordered<Mutex<BTreeMap<(&'static str, Arc<str>), Item>>>,
+    state: Ordered<Mutex<RetryState>>,
     running: AtomicBool,
 }
 
@@ -47,12 +47,15 @@ impl Default for Recovery {
     fn default() -> Self {
         let now = Instant::now();
         Self {
-            rows: Mutex::new(BTreeMap::new()),
-            state: Mutex::new(RetryState {
-                attempts: 0,
-                next: now,
-                healthy_since: now,
-            }),
+            rows: Ordered::new(Place::Short, Mutex::new(BTreeMap::new())),
+            state: Ordered::new(
+                Place::Short,
+                Mutex::new(RetryState {
+                    attempts: 0,
+                    next: now,
+                    healthy_since: now,
+                }),
+            ),
             running: AtomicBool::new(false),
         }
     }
@@ -69,7 +72,7 @@ impl Partition {
             return;
         }
         let key = (item.entity_type(), item.id());
-        let mut rows = self.recovery.rows.lock();
+        let mut rows = self.recovery.rows.take(Mutex::lock);
         match change {
             MEventType::SET => {
                 rows.insert(key, Arc::clone(item));
@@ -81,7 +84,7 @@ impl Partition {
     }
 
     pub(crate) fn recovery_status(&self) -> PartitionRecovery {
-        let state = self.recovery.state.lock();
+        let state = self.recovery.state.take(Mutex::lock);
         PartitionRecovery {
             attempts: state.attempts,
             max_attempts: MAX_ATTEMPTS,
@@ -91,7 +94,7 @@ impl Partition {
     }
 
     pub(crate) fn retry_recovery(&self) -> bool {
-        let mut state = self.recovery.state.lock();
+        let mut state = self.recovery.state.take(Mutex::lock);
         if self.domain.failure().is_none()
             || state.attempts < MAX_ATTEMPTS
             || self.recovery.running.load(Ordering::Acquire)
@@ -128,7 +131,7 @@ impl Partitions {
 
     fn consider_recovery(self: &Arc<Self>, partition: &Arc<Partition>) {
         let recovery = &partition.recovery;
-        let mut state = recovery.state.lock();
+        let mut state = recovery.state.take(Mutex::lock);
         if partition.domain.failure().is_none() {
             if state.healthy_since.elapsed() >= STABLE {
                 state.attempts = 0;
@@ -173,7 +176,7 @@ impl Partitions {
         let Some(admitting) = old.admitting.try_hold(RwLock::try_write) else {
             return false;
         };
-        let services = std::mem::take(&mut *old.services.lock());
+        let services = std::mem::take(&mut *old.services.take(Mutex::lock));
         drop(admitting);
         drop(topology);
         // Stop old services before new ones start, outside topology and waves.
@@ -209,7 +212,7 @@ impl Partitions {
             return;
         };
         let attempt = {
-            let mut state = old.recovery.state.lock();
+            let mut state = old.recovery.state.take(Mutex::lock);
             let backoff = match state.attempts {
                 0 => BACKOFF,
                 1 => BACKOFF.saturating_mul(2),
@@ -221,7 +224,13 @@ impl Partitions {
             state.attempts
         };
         let fresh = Partition::with_recovery(self, old.key.clone(), Arc::clone(&old.recovery));
-        let mut rows: Vec<Item> = old.recovery.rows.lock().values().cloned().collect();
+        let mut rows: Vec<Item> = old
+            .recovery
+            .rows
+            .take(Mutex::lock)
+            .values()
+            .cloned()
+            .collect();
         for placements in self.placements.values() {
             for placement in &placements.rows {
                 if placement.value().key() == Some(&old.key)
@@ -259,16 +268,16 @@ impl Partitions {
         }
         *admitting = false;
         {
-            let mut alive = self.alive.lock();
+            let mut alive = self.alive.take(Mutex::lock);
             alive.retain(|member| member.strong_count() > 0);
             alive.push(Arc::downgrade(&fresh));
         }
         self.open.insert(old.key.clone(), Arc::clone(&fresh));
-        old.recovery.state.lock().healthy_since = Instant::now();
+        old.recovery.state.take(Mutex::lock).healthy_since = Instant::now();
         drop(admitting);
         drop(stripes);
         let mut queued = Vec::new();
-        for (id, starter) in self.services.lock().iter() {
+        for (id, starter) in self.services.take(Mutex::lock).iter() {
             queued.push(self.start_service(&fresh, *id, Arc::clone(starter)));
         }
         self.tell_watches_of(&old.key);
@@ -284,7 +293,7 @@ impl Partitions {
 
     /// The partition `key` is another one now.
     fn tell_watches_of(&self, key: &PartitionKey) {
-        for watch in self.watches.lock().values() {
+        for watch in self.watches.take(Mutex::lock).values() {
             let covers = match &watch.opened {
                 Opened::At(at) => at.as_ref() == Some(key),
                 Opened::Span(_, keys) => keys.contains(key),

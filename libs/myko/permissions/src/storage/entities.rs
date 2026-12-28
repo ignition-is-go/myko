@@ -17,6 +17,7 @@ use myko::{
     item::{AnyItem, Eventable},
     request::RequestContext,
     server::{CheckedPersistError, MykoServerContext, RevisionGuard},
+    store::order::{Ordered, Place},
 };
 use std::{
     collections::HashSet,
@@ -118,12 +119,21 @@ impl Queries {
     }
 }
 
-#[derive(Default)]
 pub struct EntityPermissionStorage {
     queries: Mutex<Option<Arc<Queries>>>,
-    commit: Mutex<()>,
+    commit: Ordered<Mutex<()>>,
     /// Set by `attach`, and read for every revision without a lock.
     registry: OnceLock<Arc<myko::store::StoreRegistry>>,
+}
+
+impl Default for EntityPermissionStorage {
+    fn default() -> Self {
+        Self {
+            queries: Mutex::default(),
+            commit: Ordered::new(Place::Policy, Mutex::default()),
+            registry: OnceLock::default(),
+        }
+    }
 }
 fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
     let mut values = entries
@@ -305,7 +315,7 @@ impl PermissionStorage for EntityPermissionStorage {
         expected: Option<u64>,
         next: &PermissionSnapshot,
     ) -> PermissionResult<()> {
-        let commit = self.commit.lock().map_err(storage_error)?;
+        let commit = self.commit.take_or(1, Mutex::lock).map_err(storage_error)?;
         crate::runtime::exclusively(commit, || self.swap(expected, next))
     }
 }

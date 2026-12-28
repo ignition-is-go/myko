@@ -18,7 +18,10 @@ use std::{
 };
 
 use super::{Arc, Item, Mutex, PartitionKey};
-use crate::graph::EntityRef;
+use crate::{
+    graph::EntityRef,
+    store::order::{Ordered, Place},
+};
 
 type RowKey = (&'static str, Arc<str>);
 
@@ -52,16 +55,24 @@ impl Shelves {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Waiting {
     /// How many rows wait, for the many writes that find none.
     count: AtomicUsize,
-    shelves: Mutex<Shelves>,
+    shelves: Ordered<Mutex<Shelves>>,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self {
+            count: AtomicUsize::default(),
+            shelves: Ordered::new(Place::Short, Mutex::default()),
+        }
+    }
 }
 
 impl Waiting {
     fn with<R>(&self, change: impl FnOnce(&mut Shelves) -> R) -> R {
-        let mut shelves = self.shelves.lock();
+        let mut shelves = self.shelves.take(Mutex::lock);
         let changed = change(&mut shelves);
         self.count.store(shelves.places.len(), Ordering::Release);
         changed
@@ -135,7 +146,7 @@ impl Waiting {
         if self.is_empty() {
             return false;
         }
-        let mut shelves = self.shelves.lock();
+        let mut shelves = self.shelves.take(Mutex::lock);
         let Some(lot) = shelves.lots.get_mut(named) else {
             return false;
         };
@@ -151,7 +162,7 @@ impl Waiting {
 
     /// Has the rows under `named` looked at, as if an end had come.
     pub(super) fn look_again(&self, named: &Named) {
-        if let Some(lot) = self.shelves.lock().lots.get_mut(named) {
+        if let Some(lot) = self.shelves.take(Mutex::lock).lots.get_mut(named) {
             lot.has_come = true;
         }
     }
