@@ -23,6 +23,7 @@ use crate::{
     core::item::AnyItem,
     graph::{EdgeRegistration, EndpointDeletePolicy},
     server::Origin,
+    wire::MEventType,
 };
 
 type Item = Arc<dyn AnyItem>;
@@ -57,6 +58,18 @@ struct Names {
 }
 
 impl Names {
+    /// Whether `is_so` holds for one of the rows that `row` names. It makes no
+    /// names, since a removal asks for each of its rows.
+    fn any(&self, row: &Item, mut is_so: impl FnMut(&str, &Arc<str>) -> bool) -> bool {
+        self.fields
+            .iter()
+            .any(|(parent, extract)| extract(row.as_any()).is_some_and(|id| is_so(parent, &id)))
+            || self.edge.is_some_and(|edge| {
+                let ends = cascading_ends(edge, row);
+                ends.iter().any(|(end, id)| is_so(end, id))
+            })
+    }
+
     fn of(&self, row: &Item) -> impl Iterator<Item = RowName> {
         let fields = self.fields.iter().filter_map(|(parent, extract)| {
             let id = extract(row.as_any())?;
@@ -78,12 +91,16 @@ type OwnersOf = HashMap<Arc<str>, Vec<RowName>>;
 pub struct Reasons<'a> {
     relations: &'a RelationshipManager,
     ctx: &'a MykoServerContext,
-    names: HashMap<&'static str, Names>,
+    /// By type. They are few.
+    names: Vec<(&'static str, Names)>,
     /// The owners of each child, by the type of the child and the position of
     /// the relation among those of this type.
     owners: HashMap<(&'static str, usize), OwnersOf>,
     /// Rows that are there and go in the same hold.
     going: HashSet<RowName>,
+    /// The last row that was looked for and is nowhere. The rows of a cascade
+    /// mostly name the same one.
+    nowhere: Option<RowName>,
 }
 
 impl Reasons<'_> {
@@ -96,14 +113,32 @@ impl Reasons<'_> {
     /// Whether `row`, as it is now, goes for a removal of this `origin`.
     pub(crate) fn is_going(&mut self, row: &Item, origin: Origin) -> bool {
         let entity_type = row.entity_type();
-        let names = self
-            .names
-            .entry(entity_type)
-            .or_insert_with(|| self.relations.names_of(entity_type));
-        names
-            .of(row)
-            .any(|name| self.going.contains(&name) || !self.ctx.is_anywhere(&name.0, &name.1))
-            || matches!(origin, Origin::OwnerGone) && self.is_on_no_list(row)
+        let known = self.names.iter().position(|(of, _)| *of == entity_type);
+        let at = known.unwrap_or_else(|| {
+            let names = self.relations.names_of(entity_type);
+            self.names.push((entity_type, names));
+            self.names.len().saturating_sub(1)
+        });
+        let Some((_, names)) = self.names.get(at) else {
+            return false;
+        };
+        let (ctx, going, nowhere) = (self.ctx, &self.going, &mut self.nowhere);
+        let is_gone = |entity_type: &str, id: &Arc<str>| {
+            let is_known = nowhere
+                .as_ref()
+                .is_some_and(|(of, gone)| &**of == entity_type && gone == id);
+            if is_known
+                || !going.is_empty() && going.contains(&(Arc::from(entity_type), id.clone()))
+            {
+                return true;
+            }
+            let is_nowhere = !ctx.is_anywhere(entity_type, id);
+            if is_nowhere {
+                *nowhere = Some((Arc::from(entity_type), id.clone()));
+            }
+            is_nowhere
+        };
+        names.any(row, is_gone) || matches!(origin, Origin::OwnerGone) && self.is_on_no_list(row)
     }
 
     /// Those of `rows` that go. They are held together, so a row goes with
@@ -155,19 +190,20 @@ impl Reasons<'_> {
 }
 
 impl RelationshipManager {
-    /// Whether removals of this origin are asked for by a rule, and so are
-    /// judged by [`Reasons`]. What a person removes by name is not.
-    pub(crate) const fn has_reason(origin: Origin) -> bool {
-        matches!(origin, Origin::Cascade | Origin::OwnerGone)
+    /// Whether this change is a removal that a rule asks for, and so is judged
+    /// by [`Reasons`]. What a person removes by name is not.
+    pub(crate) fn judges(change: MEventType, origin: Origin) -> bool {
+        change == MEventType::DEL && matches!(origin, Origin::Cascade | Origin::OwnerGone)
     }
 
     pub(crate) fn reasons<'a>(&'a self, ctx: &'a MykoServerContext) -> Reasons<'a> {
         Reasons {
             relations: self,
             ctx,
-            names: HashMap::new(),
+            names: Vec::new(),
             owners: HashMap::new(),
             going: HashSet::new(),
+            nowhere: None,
         }
     }
 

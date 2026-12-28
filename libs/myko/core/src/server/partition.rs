@@ -2225,6 +2225,18 @@ impl Partitions {
         )
     }
 
+    /// [`newest`](Self::newest) of each of `rows`, which are of partitioned
+    /// types.
+    pub(crate) fn newest_of(&self, rows: &[Item]) -> Vec<Option<Item>> {
+        let is_routed = |row: &Item| self.placements.contains_key(row.entity_type());
+        if rows.iter().any(is_routed) {
+            let newest = |row: &Item| self.newest(row.entity_type(), &row.id());
+            rows.iter().map(newest).collect()
+        } else {
+            self.whereabouts.newest_of(rows)
+        }
+    }
+
     /// The routed rows that are in partition `key` or on their way there.
     fn routed_to(&self, key: &PartitionKey) -> Vec<Item> {
         self.placements
@@ -3951,7 +3963,7 @@ mod tests {
                 partitions.derive_in_partitions(&[], MEventType::DEL, &BTreeSet::new());
             };
             let ((), unstored) = Operation::run(derives);
-            unstored.when_stored(move |_| drop(ends.send(())));
+            unstored.when_stored(move |_| assert!(ends.send(()).is_ok()));
         });
         let limit = std::time::Duration::from_secs(10);
         assert!(ended.recv_timeout(limit).is_ok(), "it never ends");
@@ -3966,7 +3978,9 @@ mod tests {
         let key = PartitionKey::new("a");
         let partition = partitions.open(&key);
         let (goes_on, waits) = std::sync::mpsc::channel::<()>();
-        partition.domain.hand_off(move || drop(waits.recv()));
+        partition
+            .domain
+            .hand_off(move || assert!(waits.recv().is_err()));
         partitions.close(&key);
         assert!(partitions.closing.lock().contains_key(&key));
         assert!(Arc::ptr_eq(&partitions.open(&key), &partition));

@@ -5,7 +5,7 @@
 //! These are the rows of root. `partition_openings.rs` of the node store has the
 //! rows of partitions.
 
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 use std::sync::Arc;
 
@@ -182,7 +182,7 @@ fn to_the_bin(proposed: &ProposedState<'_>) -> Result<Option<MutationReplacement
     }
     let binned = soft
         .iter()
-        .map(|row| Arc::new(note(&row.id(), "bin")) as Arc<dyn AnyItem>);
+        .map(|row| -> Arc<dyn AnyItem> { Arc::new(note(&row.id(), "bin")) });
     Ok(Some(MutationReplacement {
         upserts: proposed.upserts.iter().cloned().chain(binned).collect(),
         deletes,

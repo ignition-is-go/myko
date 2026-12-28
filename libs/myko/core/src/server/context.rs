@@ -3878,16 +3878,25 @@ impl MykoServerContext {
         change: MEventType,
         origin: Origin,
     ) -> HashSet<RowName> {
-        if change != MEventType::DEL || !RelationshipManager::has_reason(origin) {
+        if !RelationshipManager::judges(change, origin) {
             return HashSet::new();
         }
+        let newest = self.newest(asked);
+        let newest = newest.iter().map(Option::as_ref);
+        self.those_that_stay(asked.iter().zip(newest), origin)
+    }
+
+    /// Those of `asked`, each with its newest write, whose removal of this
+    /// `origin` has lost its reason.
+    fn those_that_stay<'a>(
+        &self,
+        asked: impl Iterator<Item = (&'a Arc<dyn AnyItem>, Option<&'a Arc<dyn AnyItem>>)>,
+        origin: Origin,
+    ) -> HashSet<RowName> {
         let mut reasons = self.relationship_manager.reasons(self);
         let stays: Vec<_> = asked
-            .iter()
-            .filter(|row| {
-                self.newest(row)
-                    .is_some_and(|newest| !reasons.is_going(&newest, origin))
-            })
+            .filter(|(_, newest)| newest.is_some_and(|row| !reasons.is_going(row, origin)))
+            .map(|(row, _)| row)
             .collect();
         if !stays.is_empty() {
             CAUSAL_STATES.with(|slot| {
@@ -3895,7 +3904,7 @@ impl MykoServerContext {
                 let states = slot.iter_mut();
                 for state in states.filter(|at| Arc::ptr_eq(&at.owner, &self.causal_counters)) {
                     for row in &stays {
-                        state.seen.forget(row, change);
+                        state.seen.forget(row, MEventType::DEL);
                     }
                 }
             });
@@ -3903,15 +3912,28 @@ impl MykoServerContext {
         stays.into_iter().map(row_name).collect()
     }
 
-    /// The row as its newest write left it, in any partition or waiting.
-    fn newest(&self, row: &Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>> {
-        let (entity_type, id) = (row.entity_type(), row.id());
-        self.partitions()
-            .filter(|partitions| partitions.is_partitioned(entity_type))
-            .map_or_else(
-                || self.registry.owner(entity_type).one_row(entity_type, &id),
-                |partitions| partitions.newest(entity_type, &id),
-            )
+    /// Each row as its newest write left it, in any partition or waiting.
+    fn newest(&self, rows: &[Arc<dyn AnyItem>]) -> Vec<Option<Arc<dyn AnyItem>>> {
+        let partitions = self.partitions();
+        let of = |row: &Arc<dyn AnyItem>| {
+            let (entity_type, id) = (row.entity_type(), row.id());
+            match &partitions {
+                Some(partitions) if partitions.is_partitioned(entity_type) => {
+                    partitions.newest(entity_type, &id)
+                }
+                _ => self.registry.owner(entity_type).one_row(entity_type, &id),
+            }
+        };
+        match &partitions {
+            Some(partitions)
+                if rows
+                    .iter()
+                    .all(|row| partitions.is_partitioned(row.entity_type())) =>
+            {
+                partitions.newest_of(rows)
+            }
+            _ => rows.iter().map(of).collect(),
+        }
     }
 
     fn canonical_item(&self, item: &dyn AnyItem) -> Option<Arc<dyn AnyItem>> {
@@ -4144,9 +4166,33 @@ impl MykoServerContext {
             }
             by_type.retain(|_, group| !group.is_empty());
         }
-        let stays = self.lost_their_reason(items, change, origin);
+        // What each row was, in the order of the groups.
+        let mut olds: Vec<_> = by_type
+            .values()
+            .flatten()
+            .map(|item| self.canonical_item(item.as_ref()))
+            .collect();
+        let is_partitioned = self
+            .partitions()
+            .is_some_and(|all| by_type.keys().any(|of| all.is_partitioned(of)));
+        let stays = if is_partitioned {
+            self.lost_their_reason(items, change, origin)
+        } else if RelationshipManager::judges(change, origin) {
+            // Then that is their newest write.
+            let newest = olds.iter().map(Option::as_ref);
+            self.those_that_stay(by_type.values().flatten().zip(newest), origin)
+        } else {
+            HashSet::new()
+        };
         if !stays.is_empty() {
             handed.retain(|made| !stays.contains(&row_name(&made.item)));
+            let mut was = std::mem::take(&mut olds).into_iter();
+            for item in by_type.values().flatten() {
+                let old = was.next().flatten();
+                if !stays.contains(&row_name(item)) {
+                    olds.push(old);
+                }
+            }
             for group in by_type.values_mut() {
                 group.retain(|item| !stays.contains(&row_name(item)));
             }
@@ -4154,9 +4200,10 @@ impl MykoServerContext {
         }
         let mut old_by_key = HashMap::new();
         let mut graph_cascades = Vec::new();
+        let mut olds = olds.into_iter();
         for group in by_type.values() {
             for item in group {
-                let old = self.canonical_item(item.as_ref());
+                let old = olds.next().flatten();
                 if let Some(graph) = coordinated_graph {
                     if change == MEventType::DEL {
                         graph_cascades.extend(

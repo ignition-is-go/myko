@@ -527,7 +527,7 @@ fn pass(names: impl Fn((&str, &str)) -> bool) {
 fn names_tag(row: &Arc<dyn AnyItem>, tag: &str) -> bool {
     let named = row.to_value();
     // A sheet names none, so it goes by its own name.
-    let named = named["tagId"].as_str().or(named["id"].as_str()).unwrap();
+    let named = named["tagId"].as_str().or_else(|| named["id"].as_str()).unwrap();
     tag.strip_suffix('*')
         .map_or(named == tag, |start| named.starts_with(start))
 }

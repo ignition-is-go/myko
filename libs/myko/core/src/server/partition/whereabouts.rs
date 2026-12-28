@@ -150,6 +150,30 @@ impl Whereabouts {
         self.shelves.get(&named)?.lock().rows.get(&row).cloned()
     }
 
+    /// [`newest`](Self::newest) of each of `rows`. A removal asks for all its
+    /// rows, and most are in one partition. So its shelf is looked at once.
+    pub(super) fn newest_of(&self, rows: &[Item]) -> Vec<Option<Item>> {
+        let mut newest = Vec::with_capacity(rows.len());
+        while let Some(first) = rows.get(newest.len()) {
+            let holder = self
+                .place_of(first.entity_type(), &first.id())
+                .and_then(|named| self.shelves.get(&named));
+            let found = newest.len();
+            if let Some(holder) = &holder {
+                let kept = holder.lock();
+                let here = rows
+                    .iter()
+                    .skip(found)
+                    .map_while(|row| kept.rows.get(&(row.entity_type(), row.id())).cloned());
+                newest.extend(here.map(Some));
+            }
+            if newest.len() == found {
+                newest.push(None);
+            }
+        }
+        newest
+    }
+
     /// Every row of `entity_type`, wherever it is.
     pub(super) fn of_type(&self, entity_type: &str) -> Vec<Item> {
         let Some((entity_type, places)) = self.places.get_key_value(entity_type) else {
