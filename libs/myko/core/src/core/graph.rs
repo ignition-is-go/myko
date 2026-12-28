@@ -4534,6 +4534,7 @@ impl GraphIndex {
         edge_type: &str,
         request: &TraversalRequest,
         gate: Option<&crate::query::EdgeGate>,
+        walking: Option<&mut crate::query::Walking<'_>>,
     ) -> TraversalRun {
         let Some(registration) = self.registration(edge_type) else {
             return TraversalRun::empty_at(&request.start, request.target.as_ref());
@@ -4546,7 +4547,7 @@ impl GraphIndex {
             let Some(edges) = state.edge_types.get(edge_type) else {
                 return TraversalRun::empty_at(&request.start, request.target.as_ref());
             };
-            return run_bounded_traversal(request, gate, |node, output| {
+            return run_bounded_traversal(request, gate, walking, |node, output| {
                 Self::projected_traversal_neighbors(
                     registration,
                     edges,
@@ -4566,7 +4567,7 @@ impl GraphIndex {
             request.direction,
             request.scope.as_ref(),
         );
-        run_bounded_traversal(request, gate, |node, output| {
+        run_bounded_traversal(request, gate, walking, |node, output| {
             if let Some(neighbors) = adjacency.get(node) {
                 output.extend(neighbors.iter().cloned());
             }
@@ -4612,32 +4613,46 @@ pub struct TraversalResult {
 
 crate::register_typegen_type!(Direction, TraversalPath, TraversalResult);
 
-/// What `walk` finds, now and after each change of the edges `E`. For a
-/// caller that does not see every edge also after each change that can move
-/// an edge or a node into or out of its reach.
+/// What the traversal of `begin` finds, now and after each change that can
+/// change it, see [`crate::query::open_walk`].
 #[doc(hidden)]
-pub fn live_traversal<E: GraphEdge>(
+pub fn live_traversal<E>(
     ctx: crate::report::ReportContext,
-    walk: impl Fn(&crate::report::ReportContext) -> TraversalResult + Send + Sync + 'static,
-) -> hyphae::Cell<Arc<TraversalResult>, hyphae::CellImmutable> {
+    begin: impl for<'a> Fn(&'a crate::report::ReportContext) -> Result<TraversalBuilder<'a, E>>
+    + Send
+    + Sync
+    + 'static,
+) -> hyphae::Cell<Arc<TraversalResult>, hyphae::CellImmutable>
+where
+    E: GraphEdge,
+    E::Ends: TypedEdgeEnds,
+{
     use crate::core::capability::{RegistryScoped as _, RequestScoped as _};
-    use hyphae::{MapExt as _, Materialize as _};
 
     let registry = ctx.__registry().clone();
-    let edges = registry.get_or_create(E::ENTITY_NAME_STATIC);
     let read = ctx.__request().read_access();
-    match crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, &read, &registry) {
-        None => edges
-            .diffs()
-            .map(move |_| Arc::new(walk(&ctx)))
-            .materialize(),
-        Some(gate) => crate::report::live_answer(
-            &registry,
-            Some(edges.as_ref()),
-            gate.judged_types(),
-            move || walk(&ctx),
-        ),
-    }
+    let gate = crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, &read, &registry);
+    let types: Vec<_> = gate.iter().flat_map(|gate| gate.judged_types()).collect();
+    crate::query::open_walk(&registry, E::ENTITY_NAME_STATIC, &types, move |walking| {
+        begin(&ctx)
+            .and_then(|traversal| traversal.execute_internal(None, false, Some(walking)))
+            .map_or_else(
+                |_| TraversalResult {
+                    truncated: true,
+                    ..TraversalResult::default()
+                },
+                |run| run.result,
+            )
+    })
+}
+
+/// The ends of `edge`, a row of `edge_type`, if it names any.
+pub(crate) fn ends_of(edge_type: &str, edge: &dyn AnyItem) -> Option<[EntityRef; 2]> {
+    let registration = inventory::iter::<EdgeRegistration>
+        .into_iter()
+        .find(|registration| registration.edge_type == edge_type)?;
+    let ends = (registration.extract)(edge).ok()?;
+    Some([ends.a.entity, ends.b.entity])
 }
 
 impl TraversalResult {
@@ -4715,6 +4730,7 @@ fn traversal_path(
 fn run_bounded_traversal(
     request: &TraversalRequest,
     gate: Option<&crate::query::EdgeGate>,
+    mut walking: Option<&mut crate::query::Walking<'_>>,
     mut neighbors: impl FnMut(&EntityRef, &mut Vec<(Arc<str>, EntityRef)>),
 ) -> TraversalRun {
     if request
@@ -4740,8 +4756,15 @@ fn run_bounded_traversal(
         }
         scratch.clear();
         neighbors(&node, &mut scratch);
+        if let Some(walking) = walking.as_deref_mut() {
+            walking.leaves(&node, &scratch);
+        }
         if let Some(gate) = gate {
-            scratch.retain(|(edge_id, neighbor)| gate.allows_ends(edge_id, &node, neighbor));
+            let walking = walking.as_deref();
+            scratch.retain(|(edge_id, neighbor)| match walking {
+                Some(walking) => walking.allows(gate, edge_id, [&node, neighbor]),
+                None => gate.allows_ends(edge_id, &node, neighbor),
+            });
         }
         while let Some((edge_id, neighbor)) = scratch.pop() {
             if traversed_edges >= request.max_edges {
@@ -4906,6 +4929,7 @@ where
         self,
         target: Option<EntityRef>,
         record_path: bool,
+        walking: Option<&mut crate::query::Walking<'_>>,
     ) -> Result<TraversalRun> {
         let start = self.start.context("traversal start endpoint is invalid")?;
         let max_depth = self.max_depth.context("traversal max_depth is required")?;
@@ -4936,24 +4960,27 @@ where
                 record_path,
             },
             self.gate.as_ref(),
+            walking,
         ))
     }
 
     /// Execute a bounded breadth-first traversal.
     pub fn execute(self) -> Result<TraversalResult> {
-        Ok(self.execute_internal(None, false)?.result)
+        Ok(self.execute_internal(None, false, None)?.result)
     }
 
     /// Test reachability to an erased endpoint and stop at the first match.
     pub fn is_reachable(mut self, target: &EntityRef) -> Result<bool> {
         self.collect_edges = false;
-        Ok(self.execute_internal(Some(target.clone()), false)?.matched)
+        Ok(self
+            .execute_internal(Some(target.clone()), false, None)?
+            .matched)
     }
 
     /// Return the shortest path to an erased endpoint, if one is within bounds.
     pub fn path(mut self, target: &EntityRef) -> Result<Option<TraversalPath>> {
         self.collect_edges = false;
-        self.execute_internal(Some(target.clone()), true)
+        self.execute_internal(Some(target.clone()), true, None)
             .map(|run| run.path)
     }
 

@@ -619,16 +619,10 @@ fn graph_traversal_tokens(
                         if !include_edges {
                             traversal = traversal.nodes_only();
                         }
-                        let result = match scope.as_ref() {
-                            Some(scope) => traversal
-                                .within_scope(scope)
-                                .and_then(|value| value.execute()),
-                            None => traversal.execute(),
-                        };
-                        result.unwrap_or_else(|_| #krate::graph::TraversalResult {
-                            truncated: true,
-                            ..#krate::graph::TraversalResult::default()
-                        })
+                        match scope.as_ref() {
+                            Some(scope) => traversal.within_scope(scope),
+                            None => Ok(traversal),
+                        }
                 })
             }
         }
@@ -677,16 +671,10 @@ fn graph_traversal_tokens(
                         if !include_edges {
                             traversal = traversal.nodes_only();
                         }
-                        let result = match scope.as_ref() {
-                            Some(scope) => traversal
-                                .within_scope(scope)
-                                .and_then(|value| value.execute()),
-                            None => traversal.execute(),
-                        };
-                        result.unwrap_or_else(|_| #krate::graph::TraversalResult {
-                            truncated: true,
-                            ..#krate::graph::TraversalResult::default()
-                        })
+                        match scope.as_ref() {
+                            Some(scope) => traversal.within_scope(scope),
+                            None => Ok(traversal),
+                        }
                 })
             }
         }

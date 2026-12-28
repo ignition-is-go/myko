@@ -3,28 +3,34 @@
 use std::sync::Arc;
 
 use hyphae::MapQuery as _;
+use myko_auth::Content;
 
 use super::{
     QueryBuildArgs, QueryBuildContext, QueryContext, QueryHandler, ReadAccess, has_entity_source,
-    readable::Marks, readable_now,
+    readable::Marks,
 };
-use crate::{core::item::AnyItem, relationship::same, server::MykoServerContext};
+use crate::{
+    core::item::AnyItem,
+    relationship::{content_of, same},
+    server::MykoServerContext,
+    store::Whole,
+};
 
-/// How often a build is made anew because a write or a policy change came
-/// between it and the look at its rows.
-const TRIES: usize = 4;
-
-/// The rows that `query` builds, as a live answer would have them now. `None`
-/// when it builds nothing of its own.
+/// The rows that `query` builds for the rights that its caller has once they
+/// are judged. `None` when it builds nothing of its own.
+///
+/// A build is given the stores and reports of its caller, so what it makes is
+/// for the rights it began with. When they moved before its rows were judged,
+/// it is made anew. Nothing counts how often: an answer for rights that are
+/// gone never goes out.
 pub fn built_now<Q: QueryHandler + Send + Sync + 'static>(
     query: &Arc<Q>,
     query_context: &Arc<QueryContext>,
     server: &Arc<MykoServerContext>,
 ) -> Option<Vec<Arc<dyn AnyItem>>> {
     let entity_type = Q::query_item_type_static();
-    let mut left = TRIES;
     loop {
-        let read = query_context.req.read_access();
+        let mut read = query_context.req.read_access();
         let context = QueryBuildContext::new(
             query_context.clone(),
             server.registry.clone(),
@@ -38,71 +44,78 @@ pub fn built_now<Q: QueryHandler + Send + Sync + 'static>(
         .materialize();
         // The rows are taken from what was built and judged here. A gate over
         // it answers when its first change is delivered, which can be later.
-        let rows = built.snapshot();
-        let filtered = read.filtering(&entity_type).is_some();
-        let mut late = false;
-        let mut judging = read.clone();
-        let shown = rows
-            .into_iter()
-            .filter_map(|(_, held)| {
-                if !filtered {
-                    return Some(held);
-                }
-                match judge(&entity_type, held, context.marks(), &mut judging, server) {
-                    Judged::Shown(row) => Some(row),
-                    Judged::Hidden => None,
-                    Judged::Late => {
-                        late = true;
-                        None
-                    }
-                }
-            })
-            .collect();
-        left = left.saturating_sub(1);
-        if left == 0 || (!late && read.is_current()) {
+        let rows = built.snapshot().into_iter().map(|(_, row)| row).collect();
+        let began = read.clone();
+        let shown = judged(rows, &entity_type, context.marks(), &mut read, server);
+        if read.same_rights(&began) {
             return Some(shown);
         }
+        std::thread::yield_now();
     }
 }
 
-enum Judged {
-    Shown(Arc<dyn AnyItem>),
-    Hidden,
-    /// The caller may read the stored row, and what the build has of it is
-    /// not from now.
-    Late,
-}
-
-/// What a reader gets for `held`, a row that a build made. The rules are
-/// those of a live answer, see [`super::readable::readable_output`]. A row
-/// that no store has was made during this read, of rows that were judged for
-/// this reader. So nothing has to be remembered of its id.
-fn judge(
+/// `rows`, which a build made, without those that its caller may not have.
+/// Judged with the rights in force then, which `read` has afterwards.
+///
+/// The rules are those of a live answer, see
+/// [`super::readable::readable_output`]. A row that no store has was made
+/// during this read, of rows that were judged for this reader. So nothing has
+/// to be remembered of its id.
+///
+/// A build over a report or the history can hold another row than the stores
+/// have. A live answer waits until the two are equal. This read has only now,
+/// so it gives the stored row, and no row is missing for having been written
+/// meanwhile.
+fn judged(
+    rows: Vec<Arc<dyn AnyItem>>,
     entity_type: &str,
-    held: Arc<dyn AnyItem>,
     marks: &Marks,
     read: &mut ReadAccess,
     server: &MykoServerContext,
-) -> Judged {
+) -> Vec<Arc<dyn AnyItem>> {
     let registry = &server.registry;
+    if read.takes_all_now(entity_type) {
+        return rows;
+    }
     if has_entity_source(entity_type) && !marks.told() {
-        return readable_now(held, read, registry).map_or(Judged::Hidden, Judged::Shown);
+        return super::readable_rows_now(rows, entity_type, read, registry);
     }
-    let id = held.id();
-    let Some(stored) = read.read_whole(registry, |whole, _| whole.placed(entity_type, &id)) else {
-        return if marks.any() {
-            Judged::Hidden
+    let places = read.read_each(registry, &rows, |whole: &Whole<'_>, held| {
+        let stored = whole.placed(entity_type, &held.id())?;
+        let goes_out = if !marks.any() || same(&stored.row, held) {
+            GoesOut::Held
+        } else if marks.told() {
+            GoesOut::StoredFor(content_of(held.as_ref(), whole))
         } else {
-            Judged::Shown(held)
+            GoesOut::Stored
         };
-    };
-    if !read.allows(stored.row.as_ref(), &stored.content) {
-        Judged::Hidden
-    } else if !marks.any() || same(&stored.row, &held) {
-        Judged::Shown(held)
-    } else if marks.told() {
-        Judged::Late
-    } else {
-        Judged::Shown(stored.row)
-    }
+        Some((stored, goes_out))
+    });
+    rows.into_iter()
+        .zip(places)
+        .filter_map(|(held, place)| {
+            let Some((stored, goes_out)) = place else {
+                return (!marks.any()).then_some(held);
+            };
+            if !read.allows(stored.row.as_ref(), &stored.content) {
+                return None;
+            }
+            match goes_out {
+                GoesOut::Held => Some(held),
+                GoesOut::Stored => Some(stored.row),
+                GoesOut::StoredFor(own) => read.allows(held.as_ref(), &own).then_some(stored.row),
+            }
+        })
+        .collect()
+}
+
+/// What goes out for a row of a build whose stored row the caller may read.
+enum GoesOut {
+    Held,
+    Stored,
+    /// The stored row, when the caller may read the held one too, which sits
+    /// here. A report or the history told of the held one, and the build
+    /// picked it for that. To a caller that could not have read it, the pick
+    /// would tell what it was.
+    StoredFor(Content),
 }

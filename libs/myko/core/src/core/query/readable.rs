@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     core::item::AnyItem,
-    relationship::{AccessTree, AncestryIndex, content_of, row_allows_under, same},
+    relationship::{AccessTree, AncestryIndex, Placed, content_of, row_allows_under, same},
     store::{EntityStore, StoreRegistry, Whole},
 };
 
@@ -159,6 +159,18 @@ impl ReadAccess {
             .is_none_or(|from| from.auth.policy_revision() == from.revision)
     }
 
+    /// Whether `other` lets the same caller read the same rows. The revision
+    /// of the policy can differ.
+    pub(super) fn same_rights(&self, other: &Self) -> bool {
+        match (&self.rights, &other.rights) {
+            (Rights::Unrestricted, Rights::Unrestricted) => true,
+            (Rights::Restricted { access: left, .. }, Rights::Restricted { access: right, .. }) => {
+                left.fingerprint() == right.fingerprint() && left.who() == right.who()
+            }
+            _ => false,
+        }
+    }
+
     /// The same caller's access, resolved now.
     #[must_use]
     pub fn again(&self) -> Self {
@@ -229,6 +241,55 @@ impl ReadAccess {
             *self = self.again();
             collect(whole, self)
         })
+    }
+
+    /// As [`Self::read_whole`], for each of `items`. Each is read between
+    /// steps of its own, so that a long list keeps no writer out. The access
+    /// is the one in force after the last of them was read, and it is good
+    /// for all of them: had it moved meanwhile, all would be read again.
+    pub(super) fn read_each<T, R>(
+        &mut self,
+        registry: &StoreRegistry,
+        items: &[T],
+        collect: impl Fn(&Whole<'_>, &T) -> R,
+    ) -> Vec<R> {
+        for _ in 0..TRIES {
+            let found = items
+                .iter()
+                .map(|item| registry.whole(|whole| collect(whole, item)))
+                .collect();
+            if self.is_current() {
+                return found;
+            }
+            *self = self.again();
+        }
+        // No step starts while the policy is resolved once more.
+        registry.whole_alone(|whole| {
+            *self = self.again();
+            items.iter().map(|item| collect(whole, item)).collect()
+        })
+    }
+
+    /// What `answer` gives for one access that was in force from its start to
+    /// its end. It is made again for as long as the policy moves meanwhile.
+    pub(crate) fn steadily<R>(mut self, mut answer: impl FnMut(&mut Self) -> R) -> R {
+        loop {
+            let began = self.clone();
+            let given = answer(&mut self);
+            if self.is_current() && self.same_rights(&began) {
+                return given;
+            }
+            self = self.again();
+        }
+    }
+
+    /// Whether every row of `entity_type` goes to the caller, by the policy in
+    /// force. Rows that were read before this was asked need no other look.
+    pub(super) fn takes_all_now(&mut self, entity_type: &str) -> bool {
+        if !self.is_current() {
+            *self = self.again();
+        }
+        self.filtering(entity_type).is_none() && self.is_current()
     }
 }
 
@@ -741,7 +802,8 @@ pub(super) fn gate(
 
 /// `row` as the stores have it now, if the caller may read it there. For a
 /// one-shot read, which finds a row at one moment and judges it at another.
-/// `read` is resolved again when the policy moved meanwhile.
+/// `read` is resolved again when the policy moved meanwhile. For more than
+/// one row see [`readable_rows_now`].
 #[must_use]
 pub fn readable_now(
     row: Arc<dyn AnyItem>,
@@ -749,16 +811,40 @@ pub fn readable_now(
     registry: &StoreRegistry,
 ) -> Option<Arc<dyn AnyItem>> {
     let entity_type = row.entity_type();
-    if !read.judges(entity_type) {
-        return Some(row);
+    readable_rows_now(vec![row], entity_type, read, registry).pop()
+}
+
+/// `rows` of one type as the stores have them now, those that the caller may
+/// read there. All are judged with the rights in force once the last was
+/// read, so none goes out for a right that was gone by then.
+#[must_use]
+pub fn readable_rows_now(
+    rows: Vec<Arc<dyn AnyItem>>,
+    entity_type: &str,
+    read: &mut ReadAccess,
+    registry: &StoreRegistry,
+) -> Vec<Arc<dyn AnyItem>> {
+    if read.takes_all_now(entity_type) {
+        return rows;
     }
     // A source of its own makes rows that no store has.
-    if super::has_entity_source(entity_type) {
-        let content = read.read_whole(registry, |whole, _| content_of(row.as_ref(), whole));
-        return read.allows(row.as_ref(), &content).then_some(row);
-    }
-    let id = row.id();
-    readable_id(entity_type, &id, read, registry)
+    let outside = super::has_entity_source(entity_type);
+    let places = read.read_each(registry, &rows, |whole, row| {
+        if outside {
+            Some(Placed {
+                row: row.clone(),
+                content: Arc::new(content_of(row.as_ref(), whole)),
+            })
+        } else {
+            whole.placed(entity_type, &row.id())
+        }
+    });
+    places
+        .into_iter()
+        .flatten()
+        .filter(|place| read.allows(place.row.as_ref(), &place.content))
+        .map(|place| place.row)
+        .collect()
 }
 
 /// Row `id` as the stores have it now, if there is one and the caller may

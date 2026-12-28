@@ -11,12 +11,17 @@ use super::{
     FilteredCellMap, ReadAccess,
     readable::{Follows, Verdict, gate},
 };
+use myko_auth::Content;
+
 use crate::{
     core::item::AnyItem,
     graph::{EdgeRegistration, EntityRef, requirement_names},
     relationship::{AccessTree, AncestryIndex, Placed, content_of, same},
     store::{StoreRegistry, Whole},
 };
+/// How often an edge is judged anew because one of its rows moved meanwhile.
+const TRIES: usize = 4;
+
 /// Which edges of one type a restricted caller sees.
 #[derive(Clone)]
 pub struct EdgeGate(Arc<Inner>);
@@ -121,6 +126,56 @@ impl EdgeGate {
         found.visible(&read).then_some(found.row)
     }
 
+    /// As [`Self::allows_ends`], for an answer that is told of each of these
+    /// rows that `places` finds somewhere else than before.
+    ///
+    /// An index finds that out against the place that it gave last. So a
+    /// verdict counts only when that is the place that was judged. Else a row
+    /// could go back to it, and nothing would tell of the verdict from
+    /// between.
+    pub(super) fn allows_ends_as_kept(
+        &self,
+        id: &Arc<str>,
+        ends: [&EntityRef; 2],
+        places: &dyn Fn(&str) -> Option<Arc<AncestryIndex>>,
+    ) -> bool {
+        let registry = &self.0.registry;
+        let edge_type = self.0.edge.edge_type;
+        let kept = |found: &Found| {
+            let is_kept = |entity_type: &str, id: &Arc<str>, judged: Option<&Arc<Content>>| {
+                places(entity_type).is_none_or(|index| {
+                    index.current(registry, id).map(|now| now.content).as_ref() == judged
+                })
+            };
+            let nodes = found.nodes.as_ref();
+            nodes.is_none_or(|nodes| {
+                nodes.iter().zip(ends).all(|(node, end)| match node {
+                    End::Open => true,
+                    End::Missing => is_kept(&end.entity_type, &end.id, None),
+                    End::Placed(node) => is_kept(&end.entity_type, &end.id, Some(&node.content)),
+                })
+            }) && (found.own.is_none() || is_kept(edge_type, id, found.own.as_ref()))
+        };
+        let mut read = self.0.read.clone();
+        for _ in 0..TRIES {
+            let found = read.read_whole(registry, |whole, read| {
+                self.find(whole, read, id, Some(ends))
+            });
+            match found {
+                // The change that brings the edge names its ends.
+                None => return false,
+                Some(found) if kept(&found) => return found.visible(&read),
+                Some(_) => {}
+            }
+        }
+        // The rows keep moving. None moves while this runs.
+        registry.whole_alone(|whole| {
+            let read = self.0.read.again();
+            self.find(whole, &read, id, Some(ends))
+                .is_some_and(|found| kept(&found) && found.visible(&read))
+        })
+    }
+
     /// Whether the edge `id` joining `a` and `b` is visible.
     #[must_use]
     pub fn allows_ends(&self, id: &str, a: &EntityRef, b: &EntityRef) -> bool {
@@ -183,7 +238,7 @@ impl EdgeGate {
 struct Found {
     row: Arc<dyn AnyItem>,
     /// Where the edge row sits, when its type is protected.
-    own: Option<Arc<myko_auth::Content>>,
+    own: Option<Arc<Content>>,
     /// The ends. `None` is an edge row that names no ends.
     nodes: Option<[End; 2]>,
 }

@@ -44,8 +44,33 @@ pub(super) enum Told {
     /// That a row sits somewhere else. Its source brings the row itself
     /// whenever it changes.
     Moves,
-    /// Also that a row changed where it is.
+    /// That a row came or went, sits somewhere else, or can be judged another
+    /// way by a rule. For an answer that no source brings rows to, and that
+    /// gives only their ids.
+    Places,
+    /// Every change of a row.
     Changes,
+}
+
+/// What happened to a stored row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// A row above it moved it.
+    Moved,
+    /// It was written, and what may be done with it can differ.
+    Placed,
+    /// It was written, and who may read it stays.
+    Written,
+}
+
+impl Told {
+    const fn hears(self, change: Change) -> bool {
+        match self {
+            Self::Moves => matches!(change, Change::Moved),
+            Self::Places => matches!(change, Change::Moved | Change::Placed),
+            Self::Changes => true,
+        }
+    }
 }
 
 /// A set of answers. Most rows are in one answer or in none.
@@ -100,6 +125,7 @@ impl Answers {
 #[derive(Default)]
 struct Holders {
     of_moves: Answers,
+    of_places: Answers,
     of_changes: Answers,
 }
 
@@ -107,16 +133,26 @@ impl Holders {
     const fn told(&mut self, what: Told) -> &mut Answers {
         match what {
             Told::Moves => &mut self.of_moves,
+            Told::Places => &mut self.of_places,
             Told::Changes => &mut self.of_changes,
         }
     }
 
-    /// The answers that are told when the row changed, or when it `moved`.
-    fn for_each_told(&self, moved: bool, mut each: impl FnMut(AnswerId)) {
-        self.of_changes.for_each(&mut each);
-        if moved {
-            self.of_moves.for_each(each);
+    /// The answers that hear of `change`.
+    fn for_each_told(&self, change: Change, mut each: impl FnMut(AnswerId)) {
+        for (told, answers) in [
+            (Told::Moves, &self.of_moves),
+            (Told::Places, &self.of_places),
+            (Told::Changes, &self.of_changes),
+        ] {
+            if told.hears(change) {
+                answers.for_each(&mut each);
+            }
         }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.of_moves.is_none() && self.of_places.is_none() && self.of_changes.is_none()
     }
 }
 
@@ -131,13 +167,13 @@ struct Held {
 type ToldOf = (Arc<dyn Answer>, Vec<Arc<str>>);
 
 impl Held {
-    /// The answers that hold one of `rows` and are told when it changed, or
-    /// when it `moved`, each with those that it holds.
-    fn to_tell(&self, rows: &[Arc<str>], moved: bool) -> Vec<ToldOf> {
+    /// The answers that hold one of `rows` and hear of what happened to it,
+    /// each with those rows.
+    fn to_tell(&self, rows: &[(Arc<str>, Change)]) -> Vec<ToldOf> {
         let mut of = HashMap::<AnswerId, Vec<Arc<str>>, ahash::RandomState>::default();
-        for row in rows {
+        for (row, change) in rows {
             if let Some(holders) = self.by_row.get(row) {
-                holders.for_each_told(moved, |answer| {
+                holders.for_each_told(*change, |answer| {
                     of.entry(answer).or_default().push(row.clone());
                 });
             }
@@ -212,34 +248,74 @@ impl Watchers {
         };
         match moved {
             Moved::None => {}
-            Moved::Rows(rows) => self.tell(&rows, true),
-            Moved::Any => self.tell_all(true),
+            Moved::Rows(rows) => {
+                self.tell(
+                    &rows
+                        .into_iter()
+                        .map(|row| (row, Change::Moved))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Moved::Any => self.tell_all(Change::Moved),
         }
     }
 
     fn tell_changes(&self, diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>) {
         let mut rows = Vec::new();
-        if changed_rows(diff, &mut rows) {
-            self.tell(&rows, false);
+        if self.changed_rows(diff, &mut rows) {
+            self.tell(&rows);
         } else {
-            self.tell_all(false);
+            self.tell_all(Change::Placed);
         }
+    }
+
+    /// The rows that `diff` names. `false` when it can be about every row.
+    fn changed_rows(
+        &self,
+        diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>,
+        rows: &mut Vec<(Arc<str>, Change)>,
+    ) -> bool {
+        match diff {
+            MapDiff::Initial { .. } => return false,
+            MapDiff::Insert { key, .. } | MapDiff::Remove { key, .. } => {
+                rows.push((key.clone(), Change::Placed));
+            }
+            MapDiff::Update {
+                key,
+                old_value,
+                new_value,
+            } => {
+                let stays = self
+                    .index
+                    .judges_alike(old_value.as_ref(), new_value.as_ref());
+                let change = if stays {
+                    Change::Written
+                } else {
+                    Change::Placed
+                };
+                rows.push((key.clone(), change));
+            }
+            MapDiff::Batch { changes } => {
+                return changes.iter().all(|change| self.changed_rows(change, rows));
+            }
+        }
+        true
     }
 
     /// Have the answers that hold one of `rows` look at it. No lock is held
     /// while they look.
-    fn tell(&self, rows: &[Arc<str>], moved: bool) {
+    fn tell(&self, rows: &[(Arc<str>, Change)]) {
         // Its own statement, so that the lock is let go before the first look.
-        let told = lock(&self.held).to_tell(rows, moved);
+        let told = lock(&self.held).to_tell(rows);
         each_apart(told, |(answer, rows)| answer.look_at(&rows));
     }
 
-    /// Have every answer look at every row that it holds.
-    fn tell_all(&self, moved: bool) {
+    /// Have every answer that hears of `change` look at every row it holds.
+    fn tell_all(&self, change: Change) {
         let told: Vec<_> = lock(&self.held)
             .answers
             .values()
-            .filter(|(told, _)| moved || *told == Told::Changes)
+            .filter(|(told, _)| told.hears(change))
             .filter_map(|(_, answer)| answer.upgrade())
             .collect();
         each_apart(told, |answer| answer.look_at_all());
@@ -283,7 +359,7 @@ impl Watchers {
         for row in rows {
             if let Some(holders) = held.by_row.get_mut(row) {
                 holders.told(told).take_out(answer);
-                if holders.of_moves.is_none() && holders.of_changes.is_none() {
+                if holders.is_empty() {
                     held.by_row.remove(row);
                 }
             }
@@ -330,7 +406,7 @@ impl Watchers {
 /// Tell each of `answers`, also when one before it panicked, as the rule of a
 /// row can. Else the answers of other readers would keep what the change took
 /// from them. The first panic goes on once all are told.
-fn each_apart<T>(answers: Vec<T>, tell: impl Fn(T)) {
+pub(super) fn each_apart<T>(answers: Vec<T>, tell: impl Fn(T)) {
     let mut first = None;
     for answer in answers {
         let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tell(answer)));
@@ -338,18 +414,6 @@ fn each_apart<T>(answers: Vec<T>, tell: impl Fn(T)) {
     }
     if let Some(panic) = first {
         std::panic::resume_unwind(panic);
-    }
-}
-
-/// The rows that `diff` names. `false` when it can be about every row.
-fn changed_rows(diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>, rows: &mut Vec<Arc<str>>) -> bool {
-    match diff {
-        MapDiff::Initial { .. } => false,
-        MapDiff::Insert { key, .. } | MapDiff::Update { key, .. } | MapDiff::Remove { key, .. } => {
-            rows.push(key.clone());
-            true
-        }
-        MapDiff::Batch { changes } => changes.iter().all(|change| changed_rows(change, rows)),
     }
 }
 

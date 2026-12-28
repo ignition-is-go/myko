@@ -5535,9 +5535,9 @@ impl MykoServerContext {
             }
             (None, None) => all_rows(&store),
         };
-        candidates
+        let registry = &self.registry;
+        crate::query::readable_rows_now(candidates, &query_item_type, &mut read, registry)
             .into_iter()
-            .filter_map(|item| crate::query::readable_now(item, &mut read, &self.registry))
             .filter_map(|item| {
                 let typed_item =
                     downcast_any_item_arc::<Q::Item>(&item, "MykoServerContext::query_snapshot")?;

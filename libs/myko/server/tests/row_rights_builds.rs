@@ -923,7 +923,6 @@ fn a_one_shot_read_of_a_build_has_the_rows_of_a_live_answer() {
         same_rows!(
             GetAllVrDocs {},
             BrFromReport {},
-            BrRetold {},
             BrLetOut {},
             BrMadeWhileAsked { replace: false },
             GetAllBrCards {},
@@ -976,4 +975,244 @@ fn a_one_shot_read_has_a_row_that_was_written_meanwhile() {
         .map(|row| (row.id.to_string(), row.text.clone()))
         .collect();
     assert_eq!(once, rows(&[("m1", "new"), ("m2", "m2")]));
+}
+
+/// The ids and texts that a one-shot read gives.
+fn once<Q>(ctx: &MykoServerContext, query: Q, reader: &ReportContext) -> BTreeMap<String, String>
+where
+    Q: QueryHandler<Item = VrDoc> + myko::query::QueryParams + Clone + Send + Sync + 'static,
+{
+    ctx.query_snapshot(query, reader.req.clone())
+        .into_iter()
+        .map(|row| (row.id.to_string(), row.text.clone()))
+        .collect()
+}
+
+/// A build over a report changed the rows that it picked. A one-shot read
+/// gives them as they are stored. It cannot tell such a row from one that was
+/// written after the report told of it.
+#[test]
+fn a_one_shot_read_gives_the_stored_row_for_one_that_differs() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let stored = rows(&[("m1", "m1"), ("m2", "m2")]);
+    assert_eq!(once(&ctx, BrRetold {}, &reader), stored);
+}
+
+/// Doc `t1` as a report told of it when it was in dir `theirs`.
+#[myko::myko_query(VrDoc)]
+pub struct BrFromBefore {}
+impl QueryHandler for BrFromBefore {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        ctx.query_context.report(BrEveryDoc {}).ok()?;
+        let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        drop(out.insert("t1".into(), Arc::new(doc("t1", "theirs", "SECRET"))));
+        Some(out.lock())
+    }
+}
+
+/// That a build picked a row for what it was before the reader could read it
+/// tells the reader what it was.
+#[test]
+fn a_one_shot_read_tells_of_no_pick_from_before_the_right() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    ctx.set(&doc("t1", "mine", "clean")).unwrap();
+    Domain::root().flush();
+    assert_eq!(once(&ctx, BrFromBefore {}, &reader), rows(&[]));
+}
+
+thread_local! {
+    /// Where [`BrWrittenAtEachBuild`] writes, and how often it was built.
+    static EACH: RefCell<Option<(MykoServerContext, u32)>> = const { RefCell::new(None) };
+}
+
+/// The rows of [`BrFromReport`] as they were when the answer was built. Each
+/// build gives doc `m1` another text before anybody looks at its rows.
+#[myko::myko_query(VrDoc)]
+pub struct BrWrittenAtEachBuild {}
+impl QueryHandler for BrWrittenAtEachBuild {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let report = ctx.query_context.report(BrEveryDoc {}).ok()?;
+        let out = kept(&told(&report, ""));
+        EACH.with_borrow_mut(|each| {
+            if let Some((stores, built)) = each {
+                *built += 1;
+                stores.set(&doc("m1", "mine", &built.to_string())).unwrap();
+            }
+        });
+        Some(out)
+    }
+}
+
+/// A row that is written during every build is in the answer all the same,
+/// as it is stored.
+#[test]
+fn a_one_shot_read_has_a_row_that_is_written_during_every_build() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    EACH.set(Some((ctx.clone(), 0)));
+    let got = once(&ctx, BrWrittenAtEachBuild {}, &reader);
+    let (_, built) = EACH.take().unwrap();
+    assert_eq!(got, rows(&[("m1", &built.to_string()), ("m2", "m2")]));
+}
+
+/// A reader that can read every doc, until its policy limits it for good.
+/// Before that each move gives it other rights that reach as far: every row,
+/// or both organizations.
+struct Falling {
+    fallen: AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
+    both: Arc<myko_auth::Access>,
+    limited: Arc<myko_auth::Access>,
+}
+impl Falling {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fallen: AtomicBool::new(false),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            both: access(
+                "r",
+                &Grants::from([("VrOrg", "o".to_owned()), ("VrOrg", "o2".to_owned())]),
+            ),
+            limited: access("r", &Grants::from([("VrOrg", "o".to_owned())])),
+        })
+    }
+    /// The policy moves. With `limit` the reader is limited from now on.
+    fn step(&self, limit: bool) {
+        self.fallen.fetch_or(limit, Ordering::SeqCst);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl myko_auth::Authorizer for Falling {
+    fn authorize(
+        &self,
+        _: &myko_auth::AuthenticatedIdentity,
+        _: myko_auth::AuthorizationRequest<'_>,
+    ) -> Result<(), myko_auth::AuthError> {
+        Ok(())
+    }
+    fn row_access(
+        &self,
+        _: Option<&myko_auth::AuthenticatedIdentity>,
+    ) -> Option<Arc<myko_auth::Access>> {
+        if self.fallen.load(Ordering::SeqCst) {
+            return Some(self.limited.clone());
+        }
+        (self.revision() % 2 == 1).then(|| self.both.clone())
+    }
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+}
+
+thread_local! {
+    /// The policy that [`BrPolicyMoves`] moves, the stores it writes, how
+    /// often it was built, and at which build the reader is limited.
+    static FALLS: RefCell<Option<(Arc<Falling>, MykoServerContext, u32, u32)>> =
+        const { RefCell::new(None) };
+}
+
+/// Every doc as the build finds it. It takes its store, then the policy moves.
+/// At one build the move takes dir `theirs` away from the reader, and doc `t1`
+/// gets a new text after it.
+#[myko::myko_query(VrDoc)]
+pub struct BrPolicyMoves {}
+impl QueryHandler for BrPolicyMoves {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let docs = ctx.query_context.registry().get_or_create("VrDoc");
+        FALLS.with_borrow_mut(|falls| {
+            if let Some((policy, stores, built, at)) = falls {
+                *built += 1;
+                if *built <= *at {
+                    policy.step(built == at);
+                }
+                if built == at {
+                    stores.set(&doc("t1", "theirs", "SECRET")).unwrap();
+                }
+            }
+        });
+        Some(kept(&docs.as_ref().clone().lock()))
+    }
+}
+
+/// The rights that hold when a one-shot read returns are those that it is
+/// judged with, however often they moved before.
+#[test]
+fn a_one_shot_read_is_judged_with_the_rights_that_hold_when_it_returns() {
+    let _alone = alone();
+    for at in 1..=8 {
+        let (_server, ctx, _) = world();
+        let policy = Falling::new();
+        let reader = context_under(&ctx, "r", policy.clone());
+        FALLS.set(Some((policy, ctx.clone(), 0, at)));
+        let got = once(&ctx, BrPolicyMoves {}, &reader);
+        let (_, _, built, _) = FALLS.take().unwrap();
+        assert_eq!(built, at + 1, "one more build after the last move");
+        assert_eq!(got, rows(&[("m1", "m1"), ("m2", "m2")]), "at build {at}");
+    }
+}
+
+/// A policy can move without the rights of a caller. Its answer is good then,
+/// and nothing is built again for it.
+#[test]
+fn a_one_shot_read_is_built_once_while_the_rights_stay() {
+    let _alone = alone();
+    let (_server, ctx, _) = world();
+    let policy = Falling::new();
+    policy.step(true);
+    let reader = context_under(&ctx, "r", policy.clone());
+    FALLS.set(Some((policy, ctx.clone(), 0, 1)));
+    let got = once(&ctx, BrPolicyMoves {}, &reader);
+    let (_, _, built, _) = FALLS.take().unwrap();
+    assert_eq!(built, 1);
+    assert_eq!(got, rows(&[("m1", "m1"), ("m2", "m2")]));
+}
+
+/// The policy takes a right away while a one-shot read of a generated query
+/// judges its rows. A row that was judged before goes with the others.
+#[test]
+fn rows_that_were_judged_before_the_policy_moved_do_not_go_out() {
+    let _alone = alone();
+    let ids = || vec!["m1".into(), "m2".into(), "t1".into()];
+    for by_id in [false, true] {
+        for at in 1..=12 {
+            let (_server, ctx, _) = world();
+            let all = Grants::from([("VrOrg", "o".to_owned()), ("VrOrg", "o2".to_owned())]);
+            let policy = Arc::new(Moving::new(access("r", &all)));
+            let reader = context_under(&ctx, "r", policy.clone());
+            let left = std::sync::atomic::AtomicUsize::new(at);
+            let hooked = hooks::set(move |place| {
+                if place == Place::ReadRow && left.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    policy.give(access("r", &Grants::new()));
+                }
+            });
+            let got = if by_id {
+                once(
+                    &ctx,
+                    row_rights_model::doc::GetVrDocsByIds { ids: ids() },
+                    &reader,
+                )
+            } else {
+                once(&ctx, GetAllVrDocs {}, &reader)
+            };
+            drop(hooked);
+            assert_eq!(got, rows(&[]), "by id {by_id}, at read {at}");
+        }
+    }
 }

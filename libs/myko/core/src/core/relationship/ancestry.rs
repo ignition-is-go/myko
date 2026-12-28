@@ -800,6 +800,14 @@ impl AncestryIndex {
         }
     }
 
+    /// Whether a row of this type is judged the same with `new` in the place
+    /// of `old`, as far as the row itself decides it. A row rule can read any
+    /// field.
+    pub(crate) fn judges_alike(&self, old: &dyn AnyItem, new: &dyn AnyItem) -> bool {
+        self.tree.rules(self.entity_type).is_empty()
+            && self.tree.keeps_place(self.entity_type, old, new)
+    }
+
     /// Whether a change was delivered since the count `seen`, which moves to
     /// the present one, after which a row of this type can read differently
     /// for a row of another type.
