@@ -253,7 +253,11 @@ pub fn readable(
 }
 
 /// As [`readable`], for a type that `read` filters.
-fn readable_rows(
+///
+/// The rows are judged now. Later the map follows the changes that are
+/// delivered, so it can hold a row that has left reach since. It is for the
+/// one answer that it is made for.
+pub(super) fn readable_rows(
     source: &FilteredCellMap,
     entity_type: &str,
     read: &ReadAccess,
@@ -263,22 +267,6 @@ fn readable_rows(
         return CellMap::new();
     };
     rows.of(source)
-}
-
-/// Every row of `entity_type` that the caller may read, `None` when `read`
-/// does not filter the type. All builds for one caller use one map.
-pub(super) fn readable_store(
-    entity_type: &str,
-    read: &ReadAccess,
-    registry: &Arc<StoreRegistry>,
-) -> Option<EntityStore> {
-    let rows = ReadableRows::new(entity_type, read, registry)?;
-    let reader = rows.reader.clone();
-    Some(reader.store(|| {
-        let every = registry.get_or_create(entity_type).as_ref().clone().lock();
-        // Whoever asks first, it lives where the stores live.
-        registry.born_here(|| rows.of(&every))
-    }))
 }
 
 /// What a build made, without the rows that its caller may not have. For a

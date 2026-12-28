@@ -64,7 +64,7 @@ use crate::{
     report::{ReportContext, ReportHandler, ReportId},
     request::{RequestCacheScope, RequestContext},
     search::SearchIndex,
-    store::{StoreRegistry, watch_root_reads},
+    store::{StoreRegistry, TakenUp, watch_root_reads},
     view::{FilteredViewCellMap, TypedViewCellMap, ViewFactory},
     wire::{MEvent, MEventType, intern_entity_type},
 };
@@ -337,15 +337,17 @@ trait ReportCacheEntryDyn: Any + Send + Sync {
 
 struct ReportCacheEntry<T> {
     weak: hyphae::WeakCell<T, CellImmutable>,
+    taken_up: TakenUp,
 }
 
 impl<T> ReportCacheEntry<T>
 where
     T: Clone + Send + Sync + 'static,
 {
-    fn new(cell: &Cell<T, CellImmutable>) -> Self {
+    fn new(cell: &Cell<T, CellImmutable>, taken_up: TakenUp) -> Self {
         Self {
             weak: cell.downgrade(),
+            taken_up,
         }
     }
 
@@ -369,6 +371,7 @@ where
 
 struct MapCacheEntry {
     weak: WeakCellMap<Arc<str>, AnyItemArc>,
+    taken_up: TakenUp,
     /// Lazily-created typed projections keyed by `TypeId` of the output
     /// `CellMap<K, V>`. Each value is a type-erased weak cell map that can be
     /// downcast back to the concrete `WeakCellMap<K, V>`.
@@ -395,9 +398,10 @@ impl BufferedIngestType {
 }
 
 impl MapCacheEntry {
-    fn new(map: &FilteredCellMap) -> Self {
+    fn new(map: &FilteredCellMap, taken_up: TakenUp) -> Self {
         Self {
             weak: map.downgrade(),
+            taken_up,
             typed: Mutex::new(HashMap::new()),
         }
     }
@@ -440,6 +444,14 @@ impl MapCacheEntry {
         drop(typed);
         Some(built)
     }
+}
+
+/// Names one shared graph in a cache.
+struct GraphKey {
+    key: String,
+    /// The caller is limited to some rows. An open graph is then given to it
+    /// only while it has everything that is stored, see [`TakenUp`].
+    judged: bool,
 }
 
 /// Context providing capabilities to server modules.
@@ -1248,7 +1260,7 @@ impl MykoServerContext {
         id: &str,
         params: &T,
         request: &RequestContext,
-    ) -> String {
+    ) -> GraphKey {
         Self::cache_key_with_scope(kind, id, params, request, RequestCacheScope::Shared)
     }
 
@@ -1258,14 +1270,13 @@ impl MykoServerContext {
         params: &T,
         request: &RequestContext,
         scope: RequestCacheScope,
-    ) -> String {
+    ) -> GraphKey {
         let payload_hash = params.cache_key_hash();
         // Callers whose row access differs must not share a graph over
         // protected rows; callers with identical access do.
-        let partition = request
-            .read_access()
-            .partition()
-            .map_or_else(String::new, |partition| format!(":rp:{partition}"));
+        let partition = request.read_access().partition();
+        let judged = partition.is_some();
+        let partition = partition.map_or_else(String::new, |partition| format!(":rp:{partition}"));
         // NOTE(ts): Authorization is decided before a graph is built, so a
         // `Shared` graph is the same for every caller and is shared by them.
         // Splitting it per authenticated identity gave every executor its own
@@ -1273,7 +1284,7 @@ impl MykoServerContext {
         // by the number of connected clients. A graph whose output depends
         // on its caller declares `PerClient`, which also keys by the
         // identity, so a client that signs in again never reuses another's.
-        match scope {
+        let key = match scope {
             RequestCacheScope::Shared => {
                 format!(
                     "{}:{kind}:{id}:{payload_hash:016x}{partition}",
@@ -1300,7 +1311,8 @@ impl MykoServerContext {
                     },
                 )
             }
-        }
+        };
+        GraphKey { key, judged }
     }
 
     /// Get the search index.
@@ -5141,7 +5153,7 @@ impl MykoServerContext {
         // Hold the untyped map alive so the weak ref in the cache entry stays valid.
         let untyped = self.query_map_untyped(query, request);
         self.in_domain(|| {
-            Self::typed_projection(&self.query_cache, &key, &untyped, |source| {
+            Self::typed_projection(&self.query_cache, &key.key, &untyped, |source| {
                 typed_map_from_any_item_with_typed_id(source, "MykoServerContext::query_map")
             })
         })
@@ -5206,7 +5218,7 @@ impl MykoServerContext {
         let key = Self::cache_key("query", Q::query_id_static().as_ref(), &query, &request);
         let untyped = self.query_map_untyped(query, request);
         self.in_domain(|| {
-            Self::typed_projection(&self.query_cache, &key, &untyped, |source| {
+            Self::typed_projection(&self.query_cache, &key.key, &untyped, |source| {
                 typed_map_arc_from_any_item(source, "MykoServerContext::query_map_by_str")
             })
         })
@@ -5256,9 +5268,6 @@ impl MykoServerContext {
         })
     }
 
-    /// Fast-path lookup shared by the query and view untyped-map caches:
-    /// return the live shared map if the weak ref still upgrades, otherwise
-    /// evict the dead entry and report a miss.
     fn remember_refusal(&self, key: &str, refused: Option<Arc<str>>) {
         if let Some(entity_type) = refused {
             self.refused_builds.insert(key.to_owned(), entity_type);
@@ -5271,13 +5280,20 @@ impl MykoServerContext {
         }
     }
 
+    /// Fast-path lookup shared by the query and view untyped-map caches:
+    /// return the live shared map if the weak ref still upgrades, otherwise
+    /// evict the dead entry and report a miss. A map that is behind the
+    /// stores is a miss too for a caller that is limited to some rows. The
+    /// graph that is built for that caller takes its place in the cache.
     fn try_get_cached(
+        &self,
         cache: &DashMap<String, MapCacheEntry, ahash::RandomState>,
-        key: &str,
+        GraphKey { key, judged }: &GraphKey,
     ) -> Option<FilteredCellMap> {
         let existing = cache.get(key)?;
         if let Some(shared) = existing.value().get() {
-            return Some(shared);
+            let current = !judged || self.registry.is_taken_up(&existing.value().taken_up);
+            return current.then_some(shared);
         }
         drop(existing);
         cache.remove(key);
@@ -5306,7 +5322,10 @@ impl MykoServerContext {
             return typed;
         }
         // Concurrent cache sweep may have evicted the entry — re-insert and retry
-        cache.insert(key.to_owned(), MapCacheEntry::new(untyped));
+        cache.insert(
+            key.to_owned(),
+            MapCacheEntry::new(untyped, TakenUp::unknown()),
+        );
         if let Some(entry) = cache.get(key)
             && let Some(typed) = entry.value().get_or_create_typed(&project)
         {
@@ -5326,12 +5345,13 @@ impl MykoServerContext {
     /// `Some(server_ctx)`, views pass `server_ctx`) inside the closure.
     fn compute_or_cache(
         &self,
-        key: &str,
+        graph: &GraphKey,
         cache: &DashMap<String, MapCacheEntry, ahash::RandomState>,
         compute: impl FnOnce() -> FilteredCellMap,
     ) -> FilteredCellMap {
+        let key = graph.key.as_str();
         // Fast path
-        if let Some(cell) = Self::try_get_cached(cache, key) {
+        if let Some(cell) = self.try_get_cached(cache, graph) {
             self.repeat_refusal(key);
             return cell;
         }
@@ -5346,14 +5366,15 @@ impl MykoServerContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Re-check after gate
-        if let Some(cell) = Self::try_get_cached(cache, key) {
+        if let Some(cell) = self.try_get_cached(cache, graph) {
             self.repeat_refusal(key);
             return cell;
         }
 
+        let taken_up = self.registry.taken_up_now();
         let (computed, refused) = watch_root_reads(|| self.in_domain(compute));
         self.remember_refusal(key, refused);
-        cache.insert(key.to_string(), MapCacheEntry::new(&computed));
+        cache.insert(key.to_string(), MapCacheEntry::new(&computed, taken_up));
         // The gate's only job was deduping concurrent first-computation; once
         // the cache entry above is visible, any racing caller's re-check will
         // hit it directly, gate or no gate. Removing it here — rather than
@@ -5420,7 +5441,7 @@ impl MykoServerContext {
             V::request_cache_scope(),
         );
         let untyped = self.view_map_untyped(view, request);
-        if let Some(entry) = self.view_cache.get(&key)
+        if let Some(entry) = self.view_cache.get(&key.key)
             && let Some(typed) = self.in_domain(|| {
                 entry.value().get_or_create_typed(|source| {
                     typed_map_arc_from_any_item(source, "MykoServerContext::view")
@@ -5563,18 +5584,19 @@ impl MykoServerContext {
     where
         R: ReportHandler + ReportId + CacheKey + Clone + serde::Serialize + 'static,
     {
-        let key = Self::cache_key_with_scope(
+        let graph = Self::cache_key_with_scope(
             "report",
             report.report_id().as_ref(),
             &report,
             &request,
             R::request_cache_scope(),
         );
+        let key = graph.key.as_str();
         let report_id = report.report_id();
 
         // Fast path: cache hit with live cell.
-        if let Some(cell) = self.try_get_cached_report::<R>(&key) {
-            self.repeat_refusal(&key);
+        if let Some(cell) = self.try_get_cached_report::<R>(&graph) {
+            self.repeat_refusal(key);
             crate::server::report_cache_stats::record_hit(&report_id);
             tracing::trace!(
                 target: "myko::server::context::report_cache",
@@ -5589,7 +5611,7 @@ impl MykoServerContext {
         // request the same report concurrently. First thread computes, others wait.
         let gate = self
             .compute_gates
-            .entry(key.clone())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
             .clone();
         let _lock = gate
@@ -5597,8 +5619,8 @@ impl MykoServerContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Re-check after acquiring the gate — another thread may have computed while we waited.
-        if let Some(cell) = self.try_get_cached_report::<R>(&key) {
-            self.repeat_refusal(&key);
+        if let Some(cell) = self.try_get_cached_report::<R>(&graph) {
+            self.repeat_refusal(key);
             crate::server::report_cache_stats::record_hit_after_gate(&report_id);
             tracing::trace!(
                 target: "myko::server::context::report_cache",
@@ -5633,16 +5655,19 @@ impl MykoServerContext {
         // The trait returns `impl Pipeline<...>`; materialize once here so the
         // cache and downstream consumers get a concrete `Cell`. This is the only
         // materialization per report, regardless of how deep the inner chain is.
+        let taken_up = self.registry.taken_up_now();
         let (built, refused) =
             watch_root_reads(|| self.in_domain(|| report.compute(nested_ctx).materialize()));
         drop(report);
-        self.remember_refusal(&key, refused);
-        self.report_cache
-            .insert(key.clone(), Arc::new(ReportCacheEntry::new(&built)));
+        self.remember_refusal(key, refused);
+        self.report_cache.insert(
+            key.to_owned(),
+            Arc::new(ReportCacheEntry::new(&built, taken_up)),
+        );
         // See the matching comment in `query_map_untyped` — the gate is only
         // needed to dedupe concurrent first-computation, not after the cache
         // entry above is visible.
-        self.compute_gates.remove(&key);
+        self.compute_gates.remove(key);
 
         crate::server::report_cache_stats::record_miss(&report_id);
 
@@ -5650,7 +5675,10 @@ impl MykoServerContext {
     }
 
     /// Try to get a cached report cell. Returns None if missing or dead.
-    fn try_get_cached_report<R>(&self, key: &str) -> Option<Cell<Arc<R::Output>, CellImmutable>>
+    fn try_get_cached_report<R>(
+        &self,
+        GraphKey { key, judged }: &GraphKey,
+    ) -> Option<Cell<Arc<R::Output>, CellImmutable>>
     where
         R: ReportHandler + 'static,
     {
@@ -5661,7 +5689,8 @@ impl MykoServerContext {
             .downcast_ref::<ReportCacheEntry<Arc<R::Output>>>()
             && let Some(shared) = entry.get()
         {
-            return Some(shared);
+            let current = !judged || self.registry.is_taken_up(&entry.taken_up);
+            return current.then_some(shared);
         }
         // Dead entry — drop the ref before removing to avoid DashMap deadlock
         drop(existing);

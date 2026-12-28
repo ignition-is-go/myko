@@ -8,7 +8,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
 };
 
@@ -508,11 +508,8 @@ struct Pairs {
     taken_up: u64,
     /// Counts the rows found somewhere else than before, or gone.
     version: u64,
-    /// Those of them that were found since the last commit that had rows to
-    /// read began, each with the version that it made.
-    moved: VecDeque<(u64, Arc<str>)>,
-    /// The version when that commit ended.
-    committed: u64,
+    /// The last of them, up to `version`, which nobody was told of yet.
+    moved: Vec<Arc<str>>,
     /// Counts the delivered changes after which a row of this type can read
     /// differently for a row of another type that names it: the row changed,
     /// or it can sit elsewhere.
@@ -534,7 +531,7 @@ pub enum Moved {
     None,
     /// Rows that sit somewhere else now, or are gone.
     Rows(Vec<Arc<str>>),
-    /// A commit was missed. Any row can be one of them.
+    /// Another caller was told of some. Any row can be one of them.
     Any,
 }
 
@@ -678,9 +675,8 @@ impl AncestryIndex {
 
     /// Read again the rows that the delivered changes can have moved, from
     /// `registry`, the one this index was made for. Safe on any thread and at
-    /// any time. What it finds moved is told by [`Self::moved_since`], until
-    /// the next commit that has rows to read begins. So whoever asks after
-    /// each commit is told of every row.
+    /// any time. What it finds moved is kept until [`Self::moved_since`] tells
+    /// it.
     pub fn commit(&self, registry: &StoreRegistry) {
         // Before the look at what is pending: whoever was woken by a change
         // that another thread has taken up waits here until that thread has
@@ -696,10 +692,6 @@ impl AncestryIndex {
             if matches!(pending, Pending::Nothing) {
                 return;
             }
-            let committed = state.committed;
-            while state.moved.front().is_some_and(|(at, _)| *at <= committed) {
-                state.moved.pop_front();
-            }
             // With the rows to read in one hold of the state: a pair that is
             // kept after this is from a read that is not older.
             state.taken_up = registry.begun();
@@ -712,8 +704,6 @@ impl AncestryIndex {
         for id in ids {
             let _ = self.current(registry, &id);
         }
-        let mut state = self.lock();
-        state.committed = state.version;
     }
 
     /// Row `id` and where it sits, as the stores of `registry` have it
@@ -771,8 +761,7 @@ impl AncestryIndex {
         }
         if moved {
             state.version = state.version.wrapping_add(1);
-            let version = state.version;
-            state.moved.push_back((version, id.clone()));
+            state.moved.push(id.clone());
         }
         drop(state);
         (found, stamp)
@@ -780,24 +769,25 @@ impl AncestryIndex {
 
     /// The rows found moved since the version `seen`, which moves to the
     /// present one.
+    ///
+    /// Each moved row is told once and then forgotten, so an index keeps what
+    /// its caller has not asked for and no more. It serves one caller. Should
+    /// there be another, both are right: who comes for a row that the other
+    /// was told of gets [`Moved::Any`].
     #[must_use]
     pub fn moved_since(&self, seen: &mut u64) -> Moved {
-        let state = self.lock();
+        let mut state = self.lock();
         let last = std::mem::replace(seen, state.version);
-        if last == state.version {
+        let mut rows = std::mem::take(&mut state.moved);
+        let new = state.version.wrapping_sub(last);
+        drop(state);
+        if new == 0 {
             return Moved::None;
         }
-        match state.moved.front() {
-            Some((oldest, _)) if *oldest <= last.wrapping_add(1) => Moved::Rows(
-                state
-                    .moved
-                    .iter()
-                    .filter(|(version, _)| *version > last)
-                    .map(|(_, id)| id.clone())
-                    .collect(),
-            ),
-            _ => Moved::Any,
-        }
+        usize::try_from(new)
+            .ok()
+            .and_then(|new| rows.len().checked_sub(new))
+            .map_or(Moved::Any, |told| Moved::Rows(rows.split_off(told)))
     }
 
     /// Whether a change was delivered since the count `seen`, which moves to

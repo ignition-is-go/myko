@@ -5,21 +5,23 @@
 //! hold can only come to it from its source.
 //!
 //! What a caller may do with a row is worked out once for all its answers,
-//! see [`Reader`].
+//! see [`Reader`]. The rows that an answer holds are its own: they are as old
+//! as the last change that it was told of, and no other answer is made of
+//! them.
 
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
-use hyphae::{MapDiff, Materialize, Signal, SubscriptionGuard, Watchable, WeakCellMap};
+use hyphae::{MapDiff, Materialize, Signal, SubscriptionGuard, Watchable};
 use myko_auth::{Access, EntityAction};
 
 use super::{ReadAccess, ReadPartition};
 use crate::{
     core::item::AnyItem,
     relationship::{AncestryIndex, Moved, Placed, row_allows_under},
-    store::{EntityStore, StoreRegistry},
+    store::StoreRegistry,
 };
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -319,7 +321,6 @@ impl Watchers {
             partition,
             access: access.clone(),
             verdicts: Mutex::default(),
-            store: Mutex::default(),
         });
         readers.insert(partition, Arc::downgrade(&reader));
         drop(readers);
@@ -341,14 +342,17 @@ fn each_apart<T>(answers: Vec<T>, tell: impl Fn(T)) {
     }
 }
 
-/// The rows that `diff` names. `false` when it can be about every row.
+/// The rows that `diff` puts in the store. A row that it takes away is told
+/// of by the index, as one that moved. `false` when it can be about every
+/// row.
 fn changed_rows(diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>, rows: &mut Vec<Arc<str>>) -> bool {
     match diff {
         MapDiff::Initial { .. } => false,
-        MapDiff::Insert { key, .. } | MapDiff::Update { key, .. } | MapDiff::Remove { key, .. } => {
+        MapDiff::Insert { key, .. } | MapDiff::Update { key, .. } => {
             rows.push(key.clone());
             true
         }
+        MapDiff::Remove { .. } => true,
         MapDiff::Batch { changes } => changes.iter().all(|change| changed_rows(change, rows)),
     }
 }
@@ -360,11 +364,7 @@ pub(super) struct Reader {
     partition: ReadPartition,
     access: Arc<Access>,
     verdicts: Mutex<Verdicts>,
-    /// The rows that the caller may read, while a build uses them.
-    store: Mutex<Option<WeakStore>>,
 }
-
-type WeakStore = WeakCellMap<Arc<str>, Arc<dyn AnyItem>>;
 
 /// What was decided since the stores last changed.
 #[derive(Default)]
@@ -398,7 +398,11 @@ impl Verdicts {
 impl Reader {
     /// Row `id` as the stores of `registry` have it between steps, and
     /// whether the caller may read it there.
-    pub(super) fn stored(&self, registry: &StoreRegistry, id: &Arc<str>) -> Option<(Placed, bool)> {
+    pub(super) fn stored(
+        self: &Arc<Self>,
+        registry: &StoreRegistry,
+        id: &Arc<str>,
+    ) -> Option<(Placed, bool)> {
         let (placed, stamp) = self.watchers.index.current_at(registry, id);
         let placed = placed?;
         let kept = lock(&self.verdicts)
@@ -416,7 +420,15 @@ impl Reader {
             placed.row.as_ref(),
             &placed.content,
         );
-        let old = lock(&self.verdicts).keep(id, (placed.clone(), allowed), stamp);
+        // A verdict that no other answer can ask for is not kept.
+        let shared = Arc::strong_count(self) > 1;
+        let mut verdicts = lock(&self.verdicts);
+        let old = if shared {
+            verdicts.keep(id, (placed.clone(), allowed), stamp)
+        } else {
+            std::mem::take(&mut *verdicts)
+        };
+        drop(verdicts);
         // It can hold the last of a row, which goes without the lock.
         drop(old);
         Some((placed, allowed))
@@ -424,25 +436,6 @@ impl Reader {
 
     pub(super) fn access(&self) -> &Access {
         &self.access
-    }
-
-    /// The rows that the caller may read. One map for all builds that use it
-    /// at a time, made by `judged`.
-    pub(super) fn store(&self, judged: impl FnOnce() -> EntityStore) -> EntityStore {
-        let found = lock(&self.store).as_ref().and_then(WeakStore::upgrade);
-        if let Some(found) = found {
-            return found;
-        }
-        // Without the lock, since it judges every row.
-        let made = judged();
-        let mut kept = lock(&self.store);
-        // Another thread can have made one meanwhile.
-        let earlier = kept.as_ref().and_then(WeakStore::upgrade);
-        if earlier.is_none() {
-            *kept = Some(made.downgrade());
-        }
-        drop(kept);
-        earlier.unwrap_or(made)
     }
 }
 

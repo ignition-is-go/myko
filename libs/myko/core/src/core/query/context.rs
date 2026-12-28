@@ -49,7 +49,7 @@ pub struct QueryBuildContext {
     /// Whether the rows that come out of the build are judged row by row
     /// when it was given unjudged ones.
     output_judged: bool,
-    /// The stores that this build was given. A build that watches single
+    /// The stores that were made for this build. A build that watches single
     /// rows of one does not hold it, so its answer does.
     judged: Arc<Mutex<Vec<Arc<EntityStore>>>>,
 }
@@ -66,14 +66,19 @@ impl QueryStores {
     #[must_use]
     pub fn get_or_create(&self, entity_type: &str) -> Arc<EntityStore> {
         let Self(ctx) = self;
+        let store = ctx.registry.get_or_create(entity_type);
         let read = ctx.query_context.req.read_access();
         // What a build makes of unjudged rows is judged after it, if the type
         // of its rows is one that is judged.
         if (ctx.output_judged && ctx.marks.stored()) || read.filtering(entity_type).is_none() {
-            return ctx.registry.get_or_create(entity_type);
+            return store;
         }
-        let judged = super::readable::readable_store(entity_type, &read, &ctx.registry);
-        let judged = Arc::new(judged.unwrap_or_default());
+        let judged = Arc::new(super::readable::readable_rows(
+            &store.as_ref().clone().lock(),
+            entity_type,
+            &read,
+            &ctx.registry,
+        ));
         ctx.judged
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -110,13 +115,13 @@ impl QueryBuildContext {
         self
     }
 
-    /// The judged stores that this build was given so far. Whoever keeps what
+    /// The stores that were made for this build so far. Whoever keeps what
     /// it built keeps them too.
     pub(super) fn take_stores(&self) -> Vec<Arc<EntityStore>> {
         std::mem::take(&mut *self.judged.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// `built`, which lives with the judged stores that its build was given.
+    /// `built`, which lives with the stores that were made for its build.
     pub(crate) fn with_its_stores(&self, built: FilteredCellMap) -> FilteredCellMap {
         let stores = self.take_stores();
         if stores.is_empty() {

@@ -535,3 +535,32 @@ fn a_row_that_goes_and_comes_in_one_change_is_still_followed() {
         "the row is locked and still told"
     );
 }
+
+/// A store can replace all its rows in one change that names none. An answer
+/// that keeps a row by itself is told of it all the same. The row is where it
+/// was, so nothing else tells.
+#[test]
+fn an_answer_that_keeps_a_row_is_told_when_the_store_replaces_all() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    let id: Arc<str> = "x0".into();
+    let given = CellMap::new();
+    let row: Arc<dyn AnyItem> = Arc::new(doc(0, 0, false, "0"));
+    drop(given.insert(id.clone(), row));
+    *GIVEN.lock().unwrap() = Some(given);
+    let answer = context(&ctx, "r", &on_teams(&[0])).query_map_untyped(ShGiven {});
+    Domain::root().flush();
+    assert!(answer.contains_key(&id));
+    let locked: Arc<dyn AnyItem> = Arc::new(doc(0, 0, true, "0"));
+    let store = ctx.registry.get_or_create("VrDoc");
+    ctx.registry.step(["VrDoc"], || {
+        store.apply_diff_owned(MapDiff::Initial {
+            entries: vec![(id.clone(), locked)],
+        });
+    });
+    Domain::root().flush();
+    assert!(
+        !answer.contains_key(&id),
+        "the row is locked and still told"
+    );
+}

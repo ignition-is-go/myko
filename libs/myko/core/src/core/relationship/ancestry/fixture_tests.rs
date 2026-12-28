@@ -5,14 +5,19 @@
 
 use std::sync::Arc;
 
+use hyphae::scheduler::Domain;
+
 use crate::{
     auth::{
-        Access, Capability, Content, EntityAction, EntityScope, ResourceRef, RoleKey, SubjectRef,
-        Who,
+        Access, AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer,
+        Capability, Content, EntityAction, EntityScope, Principal, PrincipalKind, ResourceRef,
+        RoleKey, SubjectRef, Who,
     },
     item::{AnyItem, Eventable},
-    relationship::{AccessTree, AncestryIndex, content_of, row_allows},
+    query::ReadAccess,
+    relationship::{AccessTree, AncestryIndex, Moved, content_of, row_allows},
     store::StoreRegistry,
+    test_util::scheduler_test_serial,
 };
 
 pub mod project {
@@ -304,4 +309,104 @@ fn a_row_rule_narrows_but_never_grants() {
         open.as_ref(),
         &registry
     ));
+}
+
+/// Reads the scenes of both projects, and is limited to them.
+struct ReadsScenes;
+impl Authorizer for ReadsScenes {
+    fn authorize(
+        &self,
+        _: &AuthenticatedIdentity,
+        _: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+    fn row_access(&self, _: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        let reader = || SubjectRef::Role(RoleKey("reader".into()));
+        let who = Who {
+            principal: "r".into(),
+            roles: Arc::from([RoleKey("reader".into())]),
+        };
+        let grants = ["p1", "p2"].map(|id| {
+            let project = ResourceRef {
+                entity_type: AncProject::ENTITY_NAME_STATIC,
+                id: id.into(),
+            };
+            let read = EntityScope {
+                entity_type: AncScene::ENTITY_NAME_STATIC,
+                action: EntityAction::Read,
+            };
+            (project, reader(), Capability::new(vec![read]))
+        });
+        Some(Access::compile(who, [], grants))
+    }
+}
+
+fn reads_scenes() -> ReadAccess {
+    let identity = AuthenticatedIdentity {
+        user_id: None,
+        principal: Principal {
+            issuer: "test".into(),
+            kind: PrincipalKind::User,
+            subject: "r".into(),
+        },
+        client_id: None,
+        scopes: vec![],
+        delegation: vec![],
+        claims: serde_json::Value::Null,
+        expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+    };
+    ReadAccess::of(Some(&AuthSession::new(identity, Arc::new(ReadsScenes))))
+}
+
+/// Rows that only ever go to another parent leave nothing to read again. The
+/// index keeps none of them once its caller was told.
+#[test]
+fn a_moved_row_is_kept_until_it_is_told() {
+    let _alone = scheduler_test_serial();
+    let registry = Arc::new(StoreRegistry::new());
+    for id in ["p1", "p2"] {
+        project(&registry, id);
+    }
+    put(&registry, scene("s", "p1", false));
+    let index = AncestryIndex::of(&registry, "AncScene").expect("scenes are protected");
+    let answer = crate::query::readable(
+        registry.get_or_create("AncScene").as_ref().clone().lock(),
+        "AncScene",
+        &reads_scenes(),
+        &registry,
+    );
+    Domain::root().flush();
+    assert_eq!(answer.snapshot().len(), 1);
+    for n in 0..40_000 {
+        put(
+            &registry,
+            scene("s", if n % 2 == 0 { "p2" } else { "p1" }, false),
+        );
+        Domain::root().flush();
+        // An answer can come upon the last one after the caller was told.
+        assert!(index.lock().moved.len() <= 1, "after {n} moves");
+    }
+}
+
+/// Who asks second is not told that nothing moved.
+#[test]
+fn a_move_that_was_told_to_another_can_be_any_row() {
+    let _alone = scheduler_test_serial();
+    let registry = StoreRegistry::new();
+    for id in ["p1", "p2"] {
+        project(&registry, id);
+    }
+    put(&registry, scene("s", "p1", false));
+    let index = AncestryIndex::of(&registry, "AncScene").expect("scenes are protected");
+    let (mut first, mut second) = (0, 0);
+    indexed(&index, &registry, "s");
+    put(&registry, scene("s", "p2", false));
+    indexed(&index, &registry, "s");
+    assert!(matches!(index.moved_since(&mut first), Moved::Rows(rows) if *rows == ["s".into()]));
+    put(&registry, scene("s", "p1", false));
+    indexed(&index, &registry, "s");
+    assert!(matches!(index.moved_since(&mut second), Moved::Any));
+    assert!(matches!(index.moved_since(&mut second), Moved::None));
+    assert!(matches!(index.moved_since(&mut first), Moved::Any));
 }
