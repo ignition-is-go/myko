@@ -1114,6 +1114,20 @@ struct LiveQuerySynchronization {
     reconciliation_gate: parking_lot::ReentrantMutex<()>,
 }
 
+impl LiveQuerySynchronization {
+    /// Runs `write` while no other callback of the same query runs, and lets
+    /// the next one in before anything that `write` wrote is delivered: the
+    /// delivery can want the gate on another thread, and wait for that. The
+    /// result keeps the order of its rows from when they are stored.
+    fn in_turn(&self, write: impl FnOnce()) {
+        let turn = self.reconciliation_gate.lock();
+        hyphae::batch(|| {
+            write();
+            drop(turn);
+        });
+    }
+}
+
 impl<F> Default for LiveQueryState<F> {
     fn default() -> Self {
         Self {
@@ -1184,23 +1198,24 @@ where
         let Some(result) = result_weak.upgrade() else {
             return;
         };
-        let _reconciliation = synchronization.reconciliation_gate.lock();
-        let mut state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current_generation = synchronization
-            .generation
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        reconcile_live_query(
-            &registry,
-            &request,
-            &result,
-            &mut state,
-            new_filter.as_ref(),
-            current_generation,
-            &synchronization,
-        );
+        synchronization.in_turn(|| {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_generation = synchronization
+                .generation
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            reconcile_live_query(
+                &registry,
+                &request,
+                &result,
+                &mut state,
+                new_filter.as_ref(),
+                current_generation,
+                &synchronization,
+            );
+        });
     });
     drop(filter_cell);
     result.own(guard);
@@ -1328,11 +1343,11 @@ fn build_live_diff_callback<F: LiveFilterQuery>(
             }
             return;
         }
-        let _reconciliation = synchronization.reconciliation_gate.lock();
-        let Some(filter) = current_live_filter(&filter_state, &synchronization) else {
-            return;
-        };
-        apply_live_diff(&result, diff, &filter, &scope);
+        synchronization.in_turn(|| {
+            if let Some(filter) = current_live_filter(&filter_state, &synchronization) {
+                apply_live_diff(&result, diff, &filter, &scope);
+            }
+        });
     }
 }
 

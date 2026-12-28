@@ -19,7 +19,8 @@
 
 use std::sync::Arc;
 
-use hyphae::{Cell, CellImmutable, CellMap, Gettable, MapDiff, Mutable};
+use hyphae::{Cell, CellImmutable, CellMap, MapDiff, Mutable, WeakCellMap, scheduler::Domain};
+use parking_lot::Mutex;
 
 use super::super::item::AnyItem;
 use crate::{
@@ -109,163 +110,47 @@ impl WindowedQuerySource {
     /// suppressing off-page work while the full source map remains reactive.
     #[doc(hidden)]
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn from_map(map: &FilteredCellMap, initial_window: QueryWindow) -> Self {
-        fn snapshot(
-            entries: Vec<(Arc<str>, Arc<dyn AnyItem>)>,
-            selection: &WindowSelection,
-        ) -> WindowedQuerySnapshot {
-            let total_count = entries.len();
-            let mut entries = entries;
-            entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-            let window = match selection {
-                WindowSelection::Offset(window) => {
-                    if let Some(window) = window {
-                        let start = window.offset.min(entries.len());
-                        let end = start.saturating_add(window.limit).min(entries.len());
-                        entries = entries.get(start..end).unwrap_or_default().to_vec();
-                    }
-                    window.clone()
-                }
-                WindowSelection::Cursor(cursor) => {
-                    let (start, end) = cursor.after.as_ref().map_or_else(
-                        || {
-                            cursor.before.as_ref().map_or_else(
-                                || (0, cursor.limit.min(entries.len())),
-                                |before| {
-                                    let end = entries.partition_point(|(id, _)| id < before);
-                                    (end.saturating_sub(cursor.limit), end)
-                                },
-                            )
-                        },
-                        |after| {
-                            let start = entries.partition_point(|(id, _)| id <= after);
-                            (start, start.saturating_add(cursor.limit).min(entries.len()))
-                        },
-                    );
-                    entries = entries.get(start..end).unwrap_or_default().to_vec();
-                    None
-                }
-            };
-            WindowedQuerySnapshot {
-                entries,
-                total_count,
-                window,
-            }
-        }
-
-        fn affects_page(
-            diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>,
-            visible: &[(Arc<str>, Arc<dyn AnyItem>)],
-        ) -> bool {
-            match diff {
-                MapDiff::Initial { .. } | MapDiff::Insert { .. } | MapDiff::Remove { .. } => true,
-                MapDiff::Update { key, .. } => visible.iter().any(|(id, _)| id == key),
-                MapDiff::Batch { changes } => {
-                    changes.iter().any(|change| affects_page(change, visible))
-                }
-            }
-        }
-
-        let selection = Arc::new(std::sync::Mutex::new(WindowSelection::Offset(Some(
-            initial_window.clone(),
-        ))));
-        let snapshots = Cell::new(Arc::new(WindowedQuerySnapshot {
-            entries: Vec::new(),
-            total_count: 0,
-            window: Some(initial_window),
-        }));
-        let dispatch = Arc::new(parking_lot::ReentrantMutex::new(()));
-        let snapshots_weak = snapshots.downgrade();
-        let map_weak = map.downgrade();
-        let selection_for_diffs = selection.clone();
-        let dispatch_for_diffs = dispatch.clone();
-        let guard = map.subscribe_diffs(move |diff| {
-            let _dispatch_guard = dispatch_for_diffs.lock();
-            let Some(snapshots) = snapshots_weak.upgrade() else {
-                return;
-            };
-            let current = snapshots.get();
-            if !affects_page(diff, &current.entries) {
-                return;
-            }
-            let entries = match diff {
-                MapDiff::Initial { entries } => entries.clone(),
-                MapDiff::Insert { .. }
-                | MapDiff::Update { .. }
-                | MapDiff::Remove { .. }
-                | MapDiff::Batch { .. } => {
-                    let Some(map) = map_weak.upgrade() else {
-                        return;
-                    };
-                    map.snapshot()
-                }
-            };
-            let next = {
-                let selection = selection_for_diffs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot(entries, &selection)
-            };
-            snapshots.set(Arc::new(next));
+        let selection = WindowSelection::Offset(Some(initial_window));
+        let shown = Arc::new(selection.page_of(Vec::new()));
+        let snapshots = Cell::new(shown.clone());
+        let pager = Arc::new(Pager {
+            page: Mutex::new(Page {
+                selection,
+                shown,
+                turn: 0,
+            }),
+            made: CellMap::new(),
+            rows: map.downgrade(),
+            domain: Domain::current(),
         });
-        snapshots.own(guard);
 
-        let snapshots_weak = snapshots.downgrade();
-        let map_weak = map.downgrade();
-        let dispatch_for_window = dispatch.clone();
-        let selection_for_window = selection.clone();
-        let snapshots_for_cursor = snapshots.downgrade();
-        let map_for_cursor = map.downgrade();
-        let dispatch_for_cursor = dispatch;
-        let set_window = move |next: Option<QueryWindow>| {
-            let _dispatch_guard = dispatch_for_window.lock();
-            let next_selection = {
-                let mut current = selection_for_window
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let next = WindowSelection::Offset(next);
-                if *current == next {
-                    return;
+        let to = snapshots.downgrade();
+        snapshots.own(pager.made.subscribe_diffs(move |diff| {
+            if let MapDiff::Insert { value, .. }
+            | MapDiff::Update {
+                new_value: value, ..
+            } = diff
+                && let Some(snapshots) = to.upgrade()
+            {
+                snapshots.set(value.1.clone());
+            }
+        }));
+        let follower = pager.clone();
+        snapshots.own(map.subscribe_diffs(move |diff| {
+            follower.turn(|page| affects_page(diff, &page.shown.entries));
+        }));
+
+        let for_cursor = pager.clone();
+        Self::new_with_cursor(
+            snapshots.lock(),
+            move |next| pager.select(WindowSelection::Offset(next)),
+            move |next| {
+                if next.validate().is_ok() {
+                    for_cursor.select(WindowSelection::Cursor(next));
                 }
-                *current = next;
-                current.clone()
-            };
-            let Some(map) = map_weak.upgrade() else {
-                return;
-            };
-            let next_snapshot = snapshot(map.snapshot(), &next_selection);
-            if let Some(snapshots) = snapshots_weak.upgrade() {
-                snapshots.set(Arc::new(next_snapshot));
-            }
-        };
-
-        let set_cursor_window = move |next: QueryCursorWindow| {
-            if next.validate().is_err() {
-                return;
-            }
-            let _dispatch_guard = dispatch_for_cursor.lock();
-            let next_selection = {
-                let mut current = selection
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let next = WindowSelection::Cursor(next);
-                if *current == next {
-                    return;
-                }
-                *current = next;
-                current.clone()
-            };
-            let Some(map) = map_for_cursor.upgrade() else {
-                return;
-            };
-            let next_snapshot = snapshot(map.snapshot(), &next_selection);
-            if let Some(snapshots) = snapshots_for_cursor.upgrade() {
-                snapshots.set(Arc::new(next_snapshot));
-            }
-        };
-
-        Self::new_with_cursor(snapshots.lock(), set_window, set_cursor_window)
+            },
+        )
     }
 
     pub fn set_window(&self, window: Option<QueryWindow>) {
@@ -274,5 +159,105 @@ impl WindowedQuerySource {
 
     pub fn set_cursor_window(&self, window: QueryCursorWindow) {
         (self.set_cursor_window)(window);
+    }
+}
+
+/// Makes the pages of one source.
+struct Pager {
+    page: Mutex<Page>,
+    /// The newest page under its turn. A map, since a map delivers what is
+    /// stored in it in the order in which it was stored, whichever thread
+    /// delivers. A cell does not.
+    made: CellMap<(), (u64, Arc<WindowedQuerySnapshot>)>,
+    rows: WeakCellMap<Arc<str>, Arc<dyn AnyItem>>,
+    /// Where the pages are delivered.
+    domain: Domain,
+}
+
+struct Page {
+    selection: WindowSelection,
+    /// The newest page. It can be on its way.
+    shown: Arc<WindowedQuerySnapshot>,
+    turn: u64,
+}
+
+impl Pager {
+    fn select(&self, next: WindowSelection) {
+        self.turn(|page| {
+            let other = page.selection != next;
+            page.selection = next;
+            other
+        });
+    }
+
+    /// Makes the page again if `needed` says so. The page is let go before
+    /// anything is delivered: the delivery can want it on another thread, and
+    /// wait for that.
+    fn turn(&self, needed: impl FnOnce(&mut Page) -> bool) {
+        self.domain.batch(|| {
+            let mut page = self.page.lock();
+            if !needed(&mut page) {
+                return;
+            }
+            let Some(rows) = self.rows.upgrade() else {
+                return;
+            };
+            page.shown = Arc::new(page.selection.page_of(rows.snapshot()));
+            page.turn = page.turn.wrapping_add(1);
+            drop(self.made.insert((), (page.turn, page.shown.clone())));
+        });
+    }
+}
+
+impl WindowSelection {
+    /// The page that this selects of all `entries`.
+    fn page_of(&self, mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)>) -> WindowedQuerySnapshot {
+        let total_count = entries.len();
+        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let window = match self {
+            Self::Offset(window) => {
+                if let Some(window) = window {
+                    let start = window.offset.min(entries.len());
+                    let end = start.saturating_add(window.limit).min(entries.len());
+                    entries = entries.get(start..end).unwrap_or_default().to_vec();
+                }
+                window.clone()
+            }
+            Self::Cursor(cursor) => {
+                let (start, end) = cursor.after.as_ref().map_or_else(
+                    || {
+                        cursor.before.as_ref().map_or_else(
+                            || (0, cursor.limit.min(entries.len())),
+                            |before| {
+                                let end = entries.partition_point(|(id, _)| id < before);
+                                (end.saturating_sub(cursor.limit), end)
+                            },
+                        )
+                    },
+                    |after| {
+                        let start = entries.partition_point(|(id, _)| id <= after);
+                        (start, start.saturating_add(cursor.limit).min(entries.len()))
+                    },
+                );
+                entries = entries.get(start..end).unwrap_or_default().to_vec();
+                None
+            }
+        };
+        WindowedQuerySnapshot {
+            entries,
+            total_count,
+            window,
+        }
+    }
+}
+
+fn affects_page(
+    diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>,
+    visible: &[(Arc<str>, Arc<dyn AnyItem>)],
+) -> bool {
+    match diff {
+        MapDiff::Initial { .. } | MapDiff::Insert { .. } | MapDiff::Remove { .. } => true,
+        MapDiff::Update { key, .. } => visible.iter().any(|(id, _)| id == key),
+        MapDiff::Batch { changes } => changes.iter().any(|change| affects_page(change, visible)),
     }
 }

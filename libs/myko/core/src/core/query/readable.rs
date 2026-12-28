@@ -799,6 +799,8 @@ mod tests {
         source.apply_diff_owned(MapDiff::Initial {
             entries: vec![("b".into(), row("b"))],
         });
+        // Another test can be the one that delivers it.
+        hyphae::scheduler::Domain::root().flush();
         assert!(
             out.get_value(&"a".into()).is_none(),
             "a row from before is left"
