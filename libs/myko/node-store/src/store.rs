@@ -3602,7 +3602,6 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 }
             }
             match written {
-                Ok(_) => {}
                 Err(WriteError::Journal(error)) => {
                     stated = Err(Unstated::Journal(error.to_string()));
                     break;
@@ -3612,7 +3611,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Err(error) if stated.is_ok() => {
                     stated = Err(Unstated::Refused(format!("under {root}: {error}")));
                 }
-                Err(_) => {}
+                Ok(_) | Err(_) => {}
             }
         }
         if matches!(stated, Err(Unstated::Refused(_))) {

@@ -526,6 +526,18 @@ fn a_row_below_an_optional_field_is_shared_only_with_a_parent() {
 
 /// The ask that runs the command of the row types.
 fn write_notes(project: &str, notes: &[&str], text: &str, file: &str, secret: &str) -> Value {
+    write_notes_in_parts(project, notes, text, (file, secret), None)
+}
+
+/// The same, and the command rests for `pause` milliseconds after the notes,
+/// so that a commit of the store falls between its writes.
+fn write_notes_in_parts(
+    project: &str,
+    notes: &[&str],
+    text: &str,
+    (file, secret): (&str, &str),
+    pause: Option<u64>,
+) -> Value {
     json!({
         "do": "command",
         "name": "WriteConnectNotes",
@@ -535,6 +547,7 @@ fn write_notes(project: &str, notes: &[&str], text: &str, file: &str, secret: &s
             "text": text,
             "file": file,
             "secret": secret,
+            "pauseMs": pause,
         },
     })
 }
@@ -634,11 +647,32 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
         has_written(first, "p1", &["b4"], "after the start", "bf")
     });
 
+    // No store said that it kept something back.
+    assert_eq!(not_stored(&run.first), Vec::<String>::new());
+    assert_eq!(not_stored(&run.second), Vec::<String>::new());
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+#[test]
+fn a_command_of_a_holder_that_is_stored_in_two_commits_is_stated_and_kept() {
+    let run = Run::new("parts");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.ask(&give(&run.second, "p1", true, None));
+    let probe = write_notes("p1", &["c0"], "the grant is here", "cf", "cs");
+    second.until("the second may write under the project", |second| {
+        second.try_ask(&probe).get("error").is_none()
+    });
+
     // A command whose writes fall into two commits of the store is named in
     // the journal as one that is stored in parts. The holder states that
     // under its own root, also for what it wrote under the owner's.
-    let mut ask = write_notes("p1", &["c1", "c2"], "in two parts", "cf", "cs");
-    ask["args"]["pauseMs"] = json!(700);
+    let parts = Some(700);
+    let ask = write_notes_in_parts("p1", &["c1", "c2"], "in two parts", ("cf", "cs"), parts);
     assert_eq!(second.try_ask(&ask).get("error"), None);
     assert!(has_written(
         &mut second,
@@ -653,8 +687,7 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
     let secret = json!({ "id": "cs", "text": "in two parts" });
     assert_eq!(second.row("ConnectSecret", "cs"), Some(secret.clone()));
     // The owner does the same, where it states it under the project too.
-    let mut ask = write_notes("p1", &["d1"], "of the owner in parts", "df", "ds");
-    ask["args"]["pauseMs"] = json!(700);
+    let ask = write_notes_in_parts("p1", &["d1"], "of the owner in parts", ("df", "ds"), parts);
     assert_eq!(first.try_ask(&ask).get("error"), None);
     second.until(
         "the second shows the owner's command in two parts",
@@ -711,8 +744,7 @@ fn a_command_of_a_holder_that_a_kill_cuts_is_named_with_its_rows() {
 
     // The command writes two notes under the root of the owner and rests.
     // The store commits them, and the holder is killed before the rest.
-    let mut ask = write_notes("p1", &["e1", "e2"], "cut", "ef", "es");
-    ask["args"]["pauseMs"] = json!(600_000);
+    let ask = write_notes_in_parts("p1", &["e1", "e2"], "cut", ("ef", "es"), Some(600_000));
     second.send(&ask);
     first.until("the first shows the part that was stored", |first| {
         ["e1", "e2"]
@@ -842,6 +874,10 @@ fn a_removed_grant_stops_the_copying_and_hides_the_rows() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one course of kills and starts, read from top to bottom"
+)]
 fn both_catch_up_after_a_kill_and_a_restart() {
     let run = Run::new("restart");
     let mut first = run.first.start(&[&run.second]);

@@ -359,17 +359,17 @@ fn plain_parent_of(item: &ItemStruct, field: &Ident, krate: &Path) -> Result<Abo
         .fields
         .iter()
         .find(|it| it.ident.as_ref() == Some(field));
-    let mut ty = &found.ok_or_else(refuse)?.ty;
-    let mut optional = false;
-    if let syn::Type::Path(path) = ty
+    let whole = &found.ok_or_else(refuse)?.ty;
+    let (ty, optional) = if let syn::Type::Path(path) = whole
         && let Some(last) = path.path.segments.last()
         && last.ident == "Option"
         && let syn::PathArguments::AngleBracketed(inner) = &last.arguments
         && let Some(syn::GenericArgument::Type(inner)) = inner.args.first()
     {
-        ty = inner;
-        optional = true;
-    }
+        (inner, true)
+    } else {
+        (whole, false)
+    };
     let syn::Type::Path(path) = ty else {
         return Err(refuse());
     };

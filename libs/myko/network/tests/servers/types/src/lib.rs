@@ -204,10 +204,11 @@ fn follow(server: &MykoServer, store: &NodeStore) {
 
 fn serve(folder: PathBuf) -> Result<(), Failure> {
     let store = Arc::new(NodeStore::open(folder)?);
+    let durable: Arc<dyn myko_server::DurableStore> = store.clone();
     let server = Arc::new(
         MykoServer::builder()
             .with_bind_addr(([127, 0, 0, 1], 0).into())
-            .with_store(Arc::clone(&store) as Arc<dyn myko_server::DurableStore>)
+            .with_store(durable)
             .with_network(myko_network::Network::from_env()?)
             .build(),
     );

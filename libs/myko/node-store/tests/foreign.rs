@@ -616,7 +616,10 @@ fn remark(id: &str, plan: &str) -> Remark {
 }
 
 #[test]
-fn a_new_root_has_the_level_of_each_package_that_is_written_in_it() {
+fn a_new_root_has_the_level_of_each_package_of_the_build_that_founds_it() {
+    // A node with a grant cannot give a package its level under the root,
+    // so the owner does it for every package when it founds the root, also
+    // for one that it writes no row of.
     for both in [false, true] {
         let mut site = Site::new("fo-levels");
         site.run("ann", "t", |run| {
@@ -629,15 +632,11 @@ fn a_new_root_has_the_level_of_each_package_that_is_written_in_it() {
         let private = Root::Principal(site.owner());
         // Before a start, which decides the levels that a root lacks.
         site.as_node(|node| {
-            for (name, is_written) in [("Plan", true), ("Remark", both)] {
+            for name in ["Plan", "Remark"] {
                 let package = here(name).package;
                 let level = node.level(&root, &package);
-                if is_written {
-                    assert_eq!(level, node.level(&private, &package), "{name}");
-                    assert!(matches!(level, LevelReading::At(_)), "{name}: {level:?}");
-                } else {
-                    assert_eq!(level, LevelReading::Unrecorded, "{name}");
-                }
+                assert_eq!(level, node.level(&private, &package), "{name}");
+                assert!(matches!(level, LevelReading::At(_)), "{name}: {level:?}");
             }
         });
     }
