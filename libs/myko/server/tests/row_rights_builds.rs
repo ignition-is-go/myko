@@ -15,6 +15,7 @@
 mod row_rights_model;
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     sync::{
         Arc, Condvar, Mutex,
@@ -931,4 +932,48 @@ fn a_one_shot_read_of_a_build_has_the_rows_of_a_live_answer() {
         ctx.set(&dir("theirs", "t")).unwrap();
         ctx.set(&doc("x", "mine", "stored")).unwrap();
     }
+}
+
+thread_local! {
+    /// Where [`BrWrittenMeanwhile`] writes.
+    static STORES: RefCell<Option<MykoServerContext>> = const { RefCell::new(None) };
+}
+
+/// The rows of [`BrFromReport`] as they were when the answer was built. The
+/// first build gives doc `m1` a new text before anybody looks at its rows.
+#[myko::myko_query(VrDoc)]
+pub struct BrWrittenMeanwhile {}
+impl QueryHandler for BrWrittenMeanwhile {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let report = ctx.query_context.report(BrEveryDoc {}).ok()?;
+        let taken = told(&report, "").snapshot();
+        if let Some(stores) = STORES.take() {
+            stores.set(&doc("m1", "mine", "new")).unwrap();
+        }
+        let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        for (id, row) in taken {
+            drop(out.insert(id, row));
+        }
+        Some(out.lock())
+    }
+}
+
+/// A write between a build and the look at its rows does not take a readable
+/// row out of a one-shot answer.
+#[test]
+fn a_one_shot_read_has_a_row_that_was_written_meanwhile() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    STORES.set(Some(ctx.clone()));
+    let once: BTreeMap<_, _> = ctx
+        .query_snapshot(BrWrittenMeanwhile {}, reader.req.clone())
+        .into_iter()
+        .map(|row| (row.id.to_string(), row.text.clone()))
+        .collect();
+    assert_eq!(once, rows(&[("m1", "new"), ("m2", "m2")]));
 }
