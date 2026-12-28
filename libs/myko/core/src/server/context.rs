@@ -3107,7 +3107,7 @@ impl MykoServerContext {
         // Taken before anything a write locks, so a routed row's lock or a
         // transaction gate is never held waiting for it.
         let exclusive = writer.checks(items.iter());
-        let shared = super::affects_access(items.iter());
+        let shared = super::affects_access(items.iter()) || self.leads_to_access(&items, change);
         let gate = self.registry.access_gate();
         let Some(partitions) = self.partitions() else {
             return gate.hold(exclusive, shared, || {
@@ -3121,6 +3121,25 @@ impl MykoServerContext {
         }
         gate.hold(exclusive, shared, || {
             partitions.submit(self, items, change, origin, mode)
+        })
+    }
+
+    /// Whether a change of `items` can set off a write that takes the access
+    /// gate. This write then takes it, shared: a write that asks for the gate
+    /// with a partition's admission or a transaction gate in its hands waits
+    /// in a ring with one who holds the gate and wants those.
+    pub(crate) fn leads_to_access(&self, items: &[Arc<dyn AnyItem>], change: MEventType) -> bool {
+        if !crate::relationship::AccessTree::registered().protects_anything() {
+            return false;
+        }
+        let mut asked = None;
+        items.iter().any(|item| {
+            let entity_type = item.entity_type();
+            // A batch is of one type as a rule.
+            asked.replace(entity_type) != Some(entity_type)
+                && self
+                    .relationship_manager
+                    .leads_to_access(entity_type, change)
         })
     }
 
@@ -3465,7 +3484,9 @@ impl MykoServerContext {
     ) -> Result<bool, PersistError> {
         let _writer = WriterScope::enter(writer);
         let exclusive = writer.checks(upserts.iter().chain(&deletes));
-        let shared = super::affects_access(upserts.iter().chain(&deletes));
+        let shared = super::affects_access(upserts.iter().chain(&deletes))
+            || self.leads_to_access(&upserts, MEventType::SET)
+            || self.leads_to_access(&deletes, MEventType::DEL);
         self.registry.access_gate().hold(exclusive, shared, || {
             self.submit_replace_mutation_gated(
                 writer,

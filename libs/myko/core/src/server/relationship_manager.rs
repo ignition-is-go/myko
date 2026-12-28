@@ -448,6 +448,10 @@ pub struct RelationshipManager {
     /// Combination reservations make ensure-for check-and-create atomic without
     /// holding a lock across recursive cascade publication.
     ensure_for_in_flight: Mutex<HashSet<EnsureForReservation>>,
+
+    /// What [`Self::leads_to_access`] found, by type and by whether the write
+    /// is a removal. The relationships are fixed when this is made.
+    leads_to_access: DashMap<(&'static str, bool), bool>,
 }
 
 impl RelationshipManager {
@@ -485,6 +489,7 @@ impl RelationshipManager {
             owns_many_by_foreign: tables.owns_many_by_foreign,
             ensure_for_by_dependency: tables.ensure_for_by_dependency,
             ensure_for_in_flight: Mutex::new(HashSet::new()),
+            leads_to_access: DashMap::new(),
         }
     }
 
@@ -531,6 +536,42 @@ impl RelationshipManager {
                         .is_some_and(|lookups| lookups.iter().any(|lookup| to(lookup.foreign_type)))
             }
         }
+    }
+
+    /// Whether a write of `entity_type` can set off, through one derived
+    /// write after another, a write of a type that access rests on.
+    ///
+    /// Such a derived write takes the access gate. The gate is the first lock
+    /// of every write, so the write that sets it off takes the gate for it.
+    pub(crate) fn leads_to_access(&self, entity_type: &'static str, change: MEventType) -> bool {
+        let key = (entity_type, change == MEventType::DEL);
+        if let Some(known) = self.leads_to_access.get(&key) {
+            return *known;
+        }
+        let tree = crate::relationship::AccessTree::registered();
+        let mut seen = HashSet::new();
+        let mut ahead = vec![(entity_type.to_owned(), change)];
+        let mut leads = false;
+        while let Some((written, change)) = ahead.pop()
+            && !leads
+        {
+            let derived = std::cell::RefCell::new(Vec::new());
+            let rests = |to: &str| {
+                derived.borrow_mut().push(to.to_owned());
+                tree.affects_access(to)
+            };
+            leads = self.derives_into(&written, change, &rests)
+                || (change == MEventType::DEL && crate::graph::cascades_into(&written, &rests));
+            for next in derived.into_inner() {
+                if seen.insert(next.clone()) {
+                    // What it derives can be set or removed in its turn.
+                    ahead.push((next.clone(), MEventType::SET));
+                    ahead.push((next, MEventType::DEL));
+                }
+            }
+        }
+        self.leads_to_access.insert(key, leads);
+        leads
     }
 
     /// Whether `ensure_for` creates a type for which `to` holds.

@@ -1046,6 +1046,7 @@ impl Partition {
         // on this partition's own domain derives from one it admitted, and
         // the close runs behind it.
         let admitting = self.admitting.read_recursive();
+        let _let_in = AccessGate::let_in();
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
         if !*admitting && Domain::current() != self.domain {
             drop(admitting);
@@ -1262,9 +1263,14 @@ impl Partition {
     /// Apply an admitted write here, whether or not the partition still
     /// admits writes.
     fn apply(&self, items: Vec<Item>, change: MEventType, origin: Origin, mode: EdgeApplyMode) {
-        let result = self
-            .domain
-            .enter(|| self.ctx.submit_local(items, change, origin, mode));
+        // Its admission held the gate for the rows. What applying them sets
+        // off takes the gate, and that is before this partition's transaction
+        // gate, as for every write.
+        let leads = self.ctx.leads_to_access(&items, change);
+        let result = self.ctx.registry.access_gate().hold(false, leads, || {
+            self.domain
+                .enter(|| self.ctx.submit_local(items, change, origin, mode))
+        });
         if let Err(error) = result {
             self.fail(error);
         }
