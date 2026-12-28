@@ -49,7 +49,7 @@ use std::{
 
 use myko::{
     identity::UserId,
-    item::item_origin,
+    item::{TypeKind, item_origin, type_kind},
     server::{EventRecord, HistoryEntityKey, OperationProvenance},
     stored,
     wire::{MEvent, MEventType},
@@ -1026,6 +1026,25 @@ impl Reading<'_> {
         Ok(unread)
     }
 
+    /// `None` for a type that this program does not have.
+    fn of_type(&self, ty: &str) -> Result<Option<OfType>, String> {
+        let Some(package) = item_origin(ty).map(|origin| origin.package) else {
+            return Ok(None);
+        };
+        let unread = match type_kind(ty) {
+            TypeKind::Shared(_) => Unread::ByRoot,
+            TypeKind::Local | TypeKind::Transient => {
+                let private = self.history.counts.read().private();
+                Unread::OfAll(self.unread(&private, package)?)
+            }
+        };
+        Ok(Some(OfType {
+            package,
+            unread,
+            has_others: self.history.forms.has_others(package, ty),
+        }))
+    }
+
     /// What `user` can undo and this build can read, the newest first,
     /// starting below `before`. It stops when `each` says so.
     fn open(
@@ -1035,6 +1054,10 @@ impl Reading<'_> {
         mut each: impl FnMut(u64, Whose<'_>) -> Result<bool, String>,
     ) -> Result<(), String> {
         let mut unread: HashMap<(Root, &str), Option<u64>> = HashMap::new();
+        // NOTE(ts): a person can have changed thousands of rows in one go, and a
+        // page reads all of them. So what is the same for a whole type is asked
+        // once.
+        let mut types: HashMap<String, Option<OfType>> = HashMap::new();
         self.view.open(user, before, |first, transaction| {
             let whose = Whose { transaction, user };
             let mut of_other_forms = Vec::new();
@@ -1044,20 +1067,32 @@ impl Reading<'_> {
                 return Ok(true);
             }
             for (number, ty, id) in parts {
-                let Some(package) = item_origin(&ty).map(|origin| origin.package) else {
+                let of_type = if let Some(known) = types.get(&ty) {
+                    *known
+                } else {
+                    let of_type = self.of_type(&ty)?;
+                    *types.entry(ty.clone()).or_insert(of_type)
+                };
+                let Some(of_type) = of_type else {
                     return Ok(true);
                 };
-                let root = self.history.home_of(&ty, &id);
-                let before = if let Some(before) = unread.get(&(root, package)) {
-                    *before
-                } else {
-                    let before = self.unread(&root, package)?;
-                    *unread.entry((root, package)).or_insert(before)
+                let before = match of_type.unread {
+                    Unread::OfAll(before) => before,
+                    Unread::ByRoot => {
+                        let root = self.history.home_of(&ty, &id);
+                        let package = of_type.package;
+                        if let Some(before) = unread.get(&(root, package)) {
+                            *before
+                        } else {
+                            let before = self.unread(&root, package)?;
+                            *unread.entry((root, package)).or_insert(before)
+                        }
+                    }
                 };
                 if before.is_some_and(|before| first <= before) {
                     return Ok(true);
                 }
-                if self.history.forms.has_others(package, &ty) {
+                if of_type.has_others {
                     of_other_forms.push((number, ty, id));
                 }
             }
@@ -1088,6 +1123,25 @@ impl Reading<'_> {
     fn forget(&mut self) {
         self.changes.clear();
     }
+}
+
+/// What a page of transactions asks of each row, as far as its type tells.
+#[derive(Clone, Copy)]
+struct OfType {
+    package: &'static str,
+    unread: Unread,
+    /// See [`Forms::has_others`].
+    has_others: bool,
+}
+
+/// Up to which entry this build cannot read the changes of a type, see
+/// [`Reading::unread`].
+#[derive(Clone, Copy)]
+enum Unread {
+    /// Every row of the type is under the private root.
+    OfAll(Option<u64>),
+    /// It depends on the root of each row.
+    ByRoot,
 }
 
 fn key(ty: &str, id: &str) -> HistoryEntityKey {

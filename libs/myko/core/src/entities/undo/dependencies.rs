@@ -23,18 +23,16 @@ pub(super) fn validate(
         for registration in crate::relationship::iter_references() {
             if let Some(store) = ctx.__server_ctx().registry.get(registration.local_type) {
                 for (id, item) in store.snapshot() {
+                    let names_it =
+                        (registration.extract_refs)(item.as_any())
+                            .iter()
+                            .any(|target| {
+                                target.entity_type.as_ref() == parent.entity_type()
+                                    && target.id == parent.id()
+                            });
                     // One that this server does not write keeps nothing here.
                     let row = (registration.local_type, &*id);
-                    if !ctx.__server_ctx().goes_along(Some(row), row) {
-                        continue;
-                    }
-                    if (registration.extract_refs)(item.as_any())
-                        .iter()
-                        .any(|target| {
-                            target.entity_type.as_ref() == parent.entity_type()
-                                && target.id == parent.id()
-                        })
-                    {
+                    if names_it && ctx.__server_ctx().goes_along(Some(row), row) {
                         require_planned(ctx, &planned, registration.local_type, &id)?;
                     }
                 }
