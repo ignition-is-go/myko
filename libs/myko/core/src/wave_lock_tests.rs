@@ -76,6 +76,15 @@ mod room {
 }
 use room::WlRoom;
 
+mod note {
+    use crate::prelude::*;
+
+    /// A row of a partition.
+    #[myko_item]
+    pub struct WlNote {}
+}
+use note::WlNote;
+
 /// How long the process of one test can take. None needs more than a few
 /// seconds.
 const LIMIT: Duration = Duration::from_mins(1);
@@ -432,4 +441,41 @@ fn partitions_open_beside_a_subscriber_that_opens_one() {
             stop.store(true, Ordering::SeqCst);
         });
     });
+}
+
+#[test]
+fn a_write_waits_for_a_delivery_that_closes_its_partition() {
+    alone(
+        "a_write_waits_for_a_delivery_that_closes_its_partition",
+        || {
+            let key = || PartitionKey::new("one");
+            let root = context()
+                .with_partitions(PartitionSchema::new().partition_by::<WlNote>(move |_| key()));
+            root.open_partition(key());
+            let note = |at: &str| WlNote { id: at.into() };
+            let trigger = Cell::new(false);
+            let meet = Arc::new(Barrier::new(2));
+            let _guard = trigger.subscribe({
+                let (root, meet) = (root.clone(), Arc::clone(&meet));
+                move |signal| {
+                    if !matches!(signal, crate::hyphae::Signal::Value(go) if **go) {
+                        return;
+                    }
+                    // It lands once this delivery is done, and the write of the
+                    // other thread waits for it.
+                    root.set(&note("before")).expect("a write from root");
+                    meet.wait();
+                    std::thread::sleep(Duration::from_millis(300));
+                    root.close_partition(&key());
+                }
+            });
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    meet.wait();
+                    assert!(root.set(&note("after")).is_err(), "it is closed by now");
+                });
+                crate::hyphae::batch(|| trigger.set(true));
+            });
+        },
+    );
 }
