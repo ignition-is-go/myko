@@ -298,6 +298,30 @@ mod seal {
     }
 }
 pub use seal::*;
+// An edge at that edge.
+mod knot {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::{QBox, QBoxId, QSeal, QSealId};
+
+    #[myko_item(undoable)]
+    pub struct QKnot {
+        #[myko_partition_key]
+        pub room_id: Arc<str>,
+        pub from_id: QSealId,
+        pub to_id: QBoxId,
+    }
+    #[myko_edge]
+    impl GraphEdge for QKnot {
+        type Ends = Directed<ConcreteEndpoint<QSeal>, ConcreteEndpoint<QBox>>;
+        fn ends(&self) -> (QSealId, QBoxId) {
+            (self.from_id.clone(), self.to_id.clone())
+        }
+    }
+}
+pub use knot::*;
 // An edge that ends at an edge.
 mod tie {
     use super::{QBox, QBoxId, QWire, QWireId};
@@ -400,9 +424,9 @@ myko::submit! {
 pub const SHARED: [&str; 7] = [
     "QRoom", "QKind", "QOwner", "QTag", "QBead", "QChain", "QRope",
 ];
-pub const IN_ROOMS: [&str; 16] = [
+pub const IN_ROOMS: [&str; 17] = [
     "QBox", "QLeaf", "QTwig", "QWire", "QPart", "QCase", "QSetting", "QRemark", "QPoint", "QMark",
-    "QBin", "QPin", "QTie", "QHook", "QEcho", "QSeal",
+    "QBin", "QPin", "QTie", "QHook", "QEcho", "QSeal", "QKnot",
 ];
 
 pub fn schema() -> PartitionSchema {

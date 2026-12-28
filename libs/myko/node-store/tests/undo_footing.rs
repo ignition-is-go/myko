@@ -214,6 +214,23 @@ fn a_move_by_a_command_is_refused_while_an_edge_needs_the_row_there() {
     holds(&mut world, &["QBox:x@b", "QWire:w@b"]);
 }
 
+/// The room gets the wire behind the shared row, when nothing can refuse it.
+#[test]
+fn a_batch_that_begins_with_a_shared_row_is_refused_for_its_edge() {
+    let mut world = world("behind-shared");
+    let rows: Vec<Item> = vec![
+        Arc::new(owner("o")),
+        Arc::new(boxed("y", "b")),
+        Arc::new(wire("w", "a", "x", "x")),
+    ];
+    let command = user::command(world.ctx(), "alice", "batch");
+    let done = command.emit_set_any_batch(rows).map_err(|e| e.message);
+    drop(command);
+    world.settle();
+    refused(done, &["QWire:w", "QBox:x"]);
+    holds(&mut world, &[]);
+}
+
 #[test]
 fn an_edge_moves_with_its_ends_in_one_write() {
     let mut world = moved_box("move-both");
@@ -358,42 +375,92 @@ fn an_undo_that_takes_a_persons_row_off_its_only_list_is_refused() {
     holds(&mut world, &["QCase:c@a", "QCase:d@a", "QPart:p@a"]);
 }
 
-/// Nobody can say before the write where a route leads, so nothing refuses it.
+/// The range brings bob's wire back and moves its end to the other room.
 #[test]
-fn an_edge_waits_while_a_shared_row_moves_its_end_away() {
-    let mut world = world("route");
-    let owned_in = |room: &str| QOwner {
+fn an_edge_does_not_come_back_where_the_range_moves_its_end_away() {
+    let mut world = world("end-moves");
+    world.set("carol", "x", "b", boxed("x", "b")).unwrap();
+    world.set("alice", "move", "a", boxed("x", "a")).unwrap();
+    world
+        .set("bob", "w", "a", wire("w", "a", "x", "x"))
+        .unwrap();
+    world
+        .del("alice", "d", "a", wire("w", "a", "x", "x"))
+        .unwrap();
+    refused(world.undo("alice", "u", &["d", "move"]), &["QBox:x"]);
+    holds(&mut world, &["QBox:x@a"]);
+}
+
+fn owned_in(room: &str) -> QOwner {
+    QOwner {
         room: room.into(),
         ..owner("o")
-    };
-    world.set("carol", "o", "", owned_in("a")).unwrap();
-    world.set("bob", "x", "a", boxed("x", "a")).unwrap();
-    let mark = QMark {
+    }
+}
+fn mark() -> QMark {
+    QMark {
         id: "m".into(),
         owner_id: "o".into(),
         n: 0,
-    };
-    let seal = QSeal {
+    }
+}
+fn seal() -> QSeal {
+    QSeal {
         id: "s".into(),
         room_id: "a".into(),
         from_id: "m".into(),
         to_id: "x".into(),
+    }
+}
+
+/// Nobody can say before the write where a route leads, so nothing refuses it.
+#[test]
+fn an_edge_waits_while_a_shared_row_moves_its_end_away() {
+    let mut world = world("route");
+    world.set("carol", "o", "", owned_in("a")).unwrap();
+    world.set("bob", "x", "a", boxed("x", "a")).unwrap();
+    world.set("bob", "m", "", mark()).unwrap();
+    world.set("bob", "s", "a", seal()).unwrap();
+    let knot = QKnot {
+        id: "k".into(),
+        room_id: "a".into(),
+        from_id: "s".into(),
+        to_id: "x".into(),
     };
-    world.set("bob", "m", "", mark).unwrap();
-    world.set("bob", "s", "a", seal).unwrap();
-    let is_in = |room: &str| match room {
-        "a" => vec!["QBox:x@a", "QMark:m@a", "QOwner:o@root", "QSeal:s@a"],
-        _ => vec!["QBox:x@a", "QMark:m@b", "QOwner:o@root"],
-    };
-    holds(&mut world, &is_in("a"));
+    world.set("bob", "k", "a", knot).unwrap();
+    let there = [
+        "QBox:x@a",
+        "QKnot:k@a",
+        "QMark:m@a",
+        "QOwner:o@root",
+        "QSeal:s@a",
+    ];
+    let away = ["QBox:x@a", "QMark:m@b", "QOwner:o@root"];
+    holds(&mut world, &there);
     world.set("carol", "to", "", owned_in("b")).unwrap();
-    assert_eq!(rows(&world), is_in("b"));
+    assert_eq!(rows(&world), away);
     world.set("carol", "back", "", owned_in("a")).unwrap();
-    assert_eq!(rows(&world), is_in("a"));
+    assert_eq!(rows(&world), there);
     world.set("carol", "again", "", owned_in("b")).unwrap();
-    holds(&mut world, &is_in("b"));
+    holds(&mut world, &away);
     world.undo("carol", "u", &["again"]).unwrap();
-    holds(&mut world, &is_in("a"));
+    holds(&mut world, &there);
+}
+
+/// The undo does not see where the route leads either.
+#[test]
+fn an_edge_that_an_undo_brings_back_waits_for_its_end() {
+    let mut world = world("route-undo");
+    world.set("carol", "o", "", owned_in("b")).unwrap();
+    world.set("bob", "x", "a", boxed("x", "a")).unwrap();
+    world.set("bob", "m", "", mark()).unwrap();
+    world.set("alice", "to", "", owned_in("a")).unwrap();
+    world.set("bob", "s", "a", seal()).unwrap();
+    world.del("alice", "d", "a", seal()).unwrap();
+    world.undo("alice", "u", &["d", "to"]).unwrap();
+    holds(&mut world, &["QBox:x@a", "QMark:m@b", "QOwner:o@root"]);
+    world.set("carol", "back", "", owned_in("a")).unwrap();
+    assert!(rows(&world).contains(&"QSeal:s@a".to_owned()));
 }
 
 /// The leaf was left without its box, so a start takes it and the twig.
@@ -448,6 +515,22 @@ fn a_list_edit_is_undone_when_another_list_beside_it_has_the_row() {
     let mut world = list_edit("listed-elsewhere", false);
     world.set("bob", "e", "b", case("e", "b", &["p"])).unwrap();
     refused(world.undo("alice", "u", &["add"]), &["QPart:p"]);
+    holds(&mut world, &["QCase:c@a", "QCase:e@b", "QPart:p@a"]);
+}
+
+/// The range takes the part off the list beside it and puts it into the list
+/// of another room.
+#[test]
+fn a_list_of_another_room_that_the_undo_sets_back_keeps_no_row() {
+    let mut world = world("listed-back");
+    world.set("bob", "p", "a", part("p", "a")).unwrap();
+    world.set("alice", "c", "a", case("c", "a", &[])).unwrap();
+    world.set("bob", "e", "b", case("e", "b", &["p"])).unwrap();
+    world.set("alice", "off", "b", case("e", "b", &[])).unwrap();
+    world
+        .set("alice", "on", "a", case("c", "a", &["p"]))
+        .unwrap();
+    refused(world.undo("alice", "u", &["on", "off"]), &["QPart:p"]);
     holds(&mut world, &["QCase:c@a", "QCase:e@b", "QPart:p@a"]);
 }
 
@@ -524,6 +607,27 @@ fn the_undo_of_a_deletion_puts_the_id_into_the_list_as_it_is_now() {
             assert!(rows(&world).iter().any(|row| row.contains(":2@")));
         }
     }
+}
+
+/// The command took one id more off the list by hand, and that is an edit.
+#[test]
+fn the_undo_of_a_deletion_and_a_list_edit_needs_the_list_unchanged() {
+    let world = world("list-and-deletion");
+    for id in ["1", "2", "3"] {
+        world.set("bob", id, "", bead(id)).unwrap();
+    }
+    world
+        .set("bob", "list", "", chain("c", &["1", "2", "3"]))
+        .unwrap();
+    let command = user::command(world.ctx(), "alice", "d");
+    command.emit_del(&bead("2")).unwrap();
+    command.emit_set(&chain("c", &["3"])).unwrap();
+    drop(command);
+    world.settle();
+    let mut later = chain("c", &["3"]);
+    later.n = 7;
+    world.set("bob", "later", "", later).unwrap();
+    refused(world.undo("alice", "u", &["d"]), &["QChain:c"]);
 }
 
 /// A person wrote the list, so it is undone as every other row.
