@@ -638,7 +638,7 @@ mod card {
 use card::{BrCard, GetAllBrCards};
 
 /// What the source gives in place of [`cards`].
-static CARDS: Mutex<Option<CellMap<Arc<str>, Arc<dyn AnyItem>>>> = Mutex::new(None);
+static CARDS: Mutex<Option<Rows>> = Mutex::new(None);
 
 fn cards() -> Rows {
     let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
@@ -658,7 +658,7 @@ myko::inventory::submit! {
         // What a source asks for says nothing about the build that asks it.
         build: |ctx, _| {
             let given = CARDS.lock().unwrap().clone();
-            let cards = given.map_or_else(cards, CellMap::lock);
+            let cards = given.unwrap_or_else(cards);
             ctx.report(BrEveryDoc {}).ok().map(|_| cards)
         },
     }
@@ -691,7 +691,7 @@ fn an_open_answer_that_is_behind_its_source_is_given_to_nobody_else() {
     };
     let given = CellMap::new();
     drop(given.insert("c".into(), card("mine")));
-    *CARDS.lock().unwrap() = Some(given.clone());
+    *CARDS.lock().unwrap() = Some(given.clone().lock());
     let ask = || reader.query_map_untyped(GetAllBrCards {});
     while_nothing_is_delivered(&ctx, || {
         let first = ask();

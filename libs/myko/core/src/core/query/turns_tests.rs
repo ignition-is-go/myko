@@ -50,16 +50,17 @@ fn alone(test: &str, body: impl FnOnce()) {
         .expect("the test program starts");
     let began = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().expect("its state") {
+        let status = child.try_wait().expect("its state");
+        if status.is_some() || began.elapsed() > LIMIT {
             break status;
-        }
-        if began.elapsed() > LIMIT {
-            drop(child.kill());
-            drop(child.wait());
-            panic!("a callback waits for a lock of the thread that delivers to it");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    if status.is_none() {
+        drop(child.kill());
+        drop(child.wait());
+    }
+    let status = status.expect("a callback waits for a lock of the thread that delivers to it");
     assert!(status.success(), "{test} failed in its process: {status}");
 }
 
@@ -104,8 +105,8 @@ fn ids(rows: &[(Arc<str>, Arc<dyn AnyItem>)]) -> Vec<String> {
     servers(rows).into_iter().map(|(id, _)| id).collect()
 }
 
-const fn page(offset: usize) -> Option<QueryWindow> {
-    Some(QueryWindow { offset, limit: 1 })
+const fn page(offset: usize) -> QueryWindow {
+    QueryWindow { offset, limit: 1 }
 }
 
 /// A page of one row over the rows `a` and `c`. The first time that it changes
@@ -114,13 +115,7 @@ fn paged() -> (Rows, WindowedQuerySource, Arc<AtomicBool>) {
     let rows = Rows::new();
     put(&rows, "a", "1");
     put(&rows, "c", "1");
-    let source = WindowedQuerySource::from_map(
-        &rows.clone().lock(),
-        QueryWindow {
-            offset: 0,
-            limit: 1,
-        },
-    );
+    let source = WindowedQuerySource::from_map(&rows.clone().lock(), page(0));
     let armed = Arc::new(AtomicBool::new(false));
     let (once, to) = (armed.clone(), rows.clone());
     let guard = source.snapshots().subscribe(move |_| {
@@ -139,7 +134,7 @@ fn a_page_that_moves_reaches_a_subscriber_that_writes_rows() {
         || {
             let (_rows, source, armed) = paged();
             armed.store(true, Ordering::SeqCst);
-            source.set_window(page(1));
+            source.set_window(Some(page(1)));
             let shown = source.snapshots().get();
             assert_eq!(
                 (ids(&shown.entries), shown.total_count),
@@ -189,7 +184,7 @@ fn a_row_of_a_page_reaches_a_subscriber_that_writes_rows() {
 fn a_row_that_changes_right_after_the_page_came_to_it_is_shown_as_it_is() {
     let (rows, source, _) = paged();
     hyphae::batch(|| {
-        source.set_window(page(1));
+        source.set_window(Some(page(1)));
         put(&rows, "c", "2");
     });
     // Another test can be the one that delivers it.
@@ -204,9 +199,9 @@ fn a_row_that_changes_right_after_the_page_came_to_it_is_shown_as_it_is() {
 fn a_page_does_not_come_after_a_newer_one() {
     let (_rows, source, _) = paged();
     hyphae::batch(|| {
-        source.set_window(page(1));
+        source.set_window(Some(page(1)));
         std::thread::scope(|threads| {
-            threads.spawn(|| source.set_window(page(0)));
+            threads.spawn(|| source.set_window(Some(page(0))));
         });
     });
     // Another test can be the one that delivers it.
@@ -214,7 +209,7 @@ fn a_page_does_not_come_after_a_newer_one() {
     let shown = source.snapshots().get();
     assert_eq!(
         (ids(&shown.entries), &shown.window),
-        (vec!["a".into()], &page(0))
+        (vec!["a".into()], &Some(page(0)))
     );
 }
 
