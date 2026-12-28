@@ -268,7 +268,7 @@ impl Closure {
             }
         };
         for change in changes.values() {
-            for now in &change.now {
+            if let Some(now) = &change.now {
                 for list in relations.lists_of(now.entity_type()) {
                     for id in (list.extract_ids)(now.as_any()).unwrap_or_default() {
                         if let Some(row) = planned.owned(now, list.foreign_type, &id) {
@@ -278,7 +278,7 @@ impl Closure {
                 }
             }
             // A row that comes back, or that goes from beside its owner.
-            for after in &change.after {
+            if let Some(after) = &change.after {
                 for list in relations.lists_with(after.entity_type()) {
                     let comes = change.now.as_ref().is_none_or(|now| {
                         let named = std::slice::from_ref(now);
@@ -418,11 +418,11 @@ impl Closure {
                 .filter(|(_, edge)| Arc::ptr_eq(edge, row))
             {
                 let ends = |row: &Item| edge.ends_of(row.as_ref()).map_err(|e| e.to_string());
-                let had = now.map(ends).transpose()?;
-                let had = |end: &EntityRef| had.iter().flatten().any(|(_, had, _)| had == end);
+                let before = now.map(ends).transpose()?;
+                let had = |end: &EntityRef| before.iter().flatten().any(|(_, had, _)| had == end);
                 for (_, end, outlives) in ends(row)? {
                     // It goes on without an end that it outlives.
-                    if !stays(&end, Some(row)) && !(outlives && had(&end)) {
+                    if !(stays(&end, Some(row)) || outlives && had(&end)) {
                         missing.push((end, false));
                     }
                 }

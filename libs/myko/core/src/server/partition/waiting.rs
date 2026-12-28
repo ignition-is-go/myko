@@ -26,7 +26,7 @@ type RowKey = (&'static str, Arc<str>);
 pub(super) type Named = Option<PartitionKey>;
 
 #[derive(Default)]
-struct Shelf {
+struct Lot {
     rows: BTreeMap<RowKey, Item>,
     /// The ends that edges here wait for.
     ends: HashSet<EntityRef>,
@@ -36,17 +36,17 @@ struct Shelf {
 
 #[derive(Default)]
 struct Shelves {
-    shelves: BTreeMap<Named, Shelf>,
+    lots: BTreeMap<Named, Lot>,
     places: HashMap<RowKey, Named>,
 }
 
 impl Shelves {
     fn take(&mut self, row: &RowKey) -> Option<Item> {
         let named = self.places.remove(row)?;
-        let shelf = self.shelves.get_mut(&named)?;
-        let item = shelf.rows.remove(row);
-        if shelf.rows.is_empty() {
-            self.shelves.remove(&named);
+        let lot = self.lots.get_mut(&named)?;
+        let item = lot.rows.remove(row);
+        if lot.rows.is_empty() {
+            self.lots.remove(&named);
         }
         item
     }
@@ -60,7 +60,7 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
-    fn change<R>(&self, change: impl FnOnce(&mut Shelves) -> R) -> R {
+    fn with<R>(&self, change: impl FnOnce(&mut Shelves) -> R) -> R {
         let mut shelves = self.shelves.lock();
         let changed = change(&mut shelves);
         self.count.store(shelves.places.len(), Ordering::Release);
@@ -74,12 +74,12 @@ impl Waiting {
     /// `row` waits for the partition that it names and for `ends`.
     pub(super) fn put(&self, named: Named, row: &Item, ends: Vec<EntityRef>) {
         let key = (row.entity_type(), row.id());
-        self.change(|shelves| {
+        self.with(|shelves| {
             drop(shelves.take(&key));
             shelves.places.insert(key.clone(), named.clone());
-            let shelf = shelves.shelves.entry(named).or_default();
-            shelf.rows.insert(key, Arc::clone(row));
-            shelf.ends.extend(ends);
+            let lot = shelves.lots.entry(named).or_default();
+            lot.rows.insert(key, Arc::clone(row));
+            lot.ends.extend(ends);
         });
     }
 
@@ -88,22 +88,22 @@ impl Waiting {
         if self.is_empty() {
             return Vec::new();
         }
-        self.change(|shelves| {
-            let shelf = shelves.shelves.remove(named).unwrap_or_default();
-            for row in shelf.rows.keys() {
+        self.with(|shelves| {
+            let lot = shelves.lots.remove(named).unwrap_or_default();
+            for row in lot.rows.keys() {
                 shelves.places.remove(row);
             }
-            shelf.rows.into_values().collect()
+            lot.rows.into_values().collect()
         })
     }
 
     /// Takes `row` when it is the one that waits, and not a later one.
     pub(super) fn take(&self, row: &Item) -> bool {
         let key = (row.entity_type(), row.id());
-        self.change(|shelves| {
+        self.with(|shelves| {
             let named = shelves.places.get(&key);
             let waits = named
-                .and_then(|named| shelves.shelves.get(named)?.rows.get(&key))
+                .and_then(|named| shelves.lots.get(named)?.rows.get(&key))
                 .is_some_and(|waiting| Arc::ptr_eq(waiting, row));
             waits && shelves.take(&key).is_some()
         })
@@ -112,7 +112,7 @@ impl Waiting {
     /// The row was written, so what waits is not the newest.
     pub(super) fn written(&self, entity_type: &'static str, id: &Arc<str>) {
         if !self.is_empty() {
-            self.change(|shelves| drop(shelves.take(&(entity_type, Arc::clone(id)))));
+            self.with(|shelves| drop(shelves.take(&(entity_type, Arc::clone(id)))));
         }
     }
 
@@ -121,11 +121,12 @@ impl Waiting {
             return None;
         }
         let key = (entity_type, Arc::clone(id));
-        let shelves = self.shelves.lock();
-        let places: &HashMap<(&str, Arc<str>), Named> = &shelves.places;
-        let named = places.get(&key)?;
-        let rows: &BTreeMap<(&str, Arc<str>), Item> = &shelves.shelves.get(named)?.rows;
-        rows.get(&key).cloned()
+        self.with(|shelves| {
+            let places: &HashMap<(&str, Arc<str>), Named> = &shelves.places;
+            let named = places.get(&key)?;
+            let rows: &BTreeMap<(&str, Arc<str>), Item> = &shelves.lots.get(named)?.rows;
+            rows.get(&key).cloned()
+        })
     }
 
     /// Notes which of `rows` are ends that an edge under `named` waits for.
@@ -135,22 +136,23 @@ impl Waiting {
             return false;
         }
         let mut shelves = self.shelves.lock();
-        let Some(shelf) = shelves.shelves.get_mut(named) else {
+        let Some(lot) = shelves.lots.get_mut(named) else {
             return false;
         };
         let is_end = |row: &Item| {
             let end = EntityRef::new(row.entity_type(), row.id());
-            shelf.ends.contains(&end)
+            lot.ends.contains(&end)
         };
-        let has_come = !shelf.ends.is_empty() && rows.iter().any(is_end);
-        shelf.has_come |= has_come;
+        let has_come = !lot.ends.is_empty() && rows.iter().any(is_end);
+        lot.has_come |= has_come;
+        drop(shelves);
         has_come
     }
 
     /// Has the rows under `named` looked at, as if an end had come.
     pub(super) fn look_again(&self, named: &Named) {
-        if let Some(shelf) = self.shelves.lock().shelves.get_mut(named) {
-            shelf.has_come = true;
+        if let Some(lot) = self.shelves.lock().lots.get_mut(named) {
+            lot.has_come = true;
         }
     }
 
@@ -159,14 +161,13 @@ impl Waiting {
         if self.is_empty() {
             return Vec::new();
         }
-        let mut shelves = self.shelves.lock();
-        match shelves.shelves.get_mut(named) {
-            Some(shelf) if shelf.has_come => {
-                shelf.has_come = false;
-                shelf.rows.values().cloned().collect()
-            }
-            _ => Vec::new(),
-        }
+        self.with(|shelves| {
+            let lot = shelves.lots.get_mut(named).filter(|lot| lot.has_come);
+            lot.map_or_else(Vec::new, |lot| {
+                lot.has_come = false;
+                lot.rows.values().cloned().collect()
+            })
+        })
     }
 
     /// Every row that waits.
@@ -174,11 +175,9 @@ impl Waiting {
         if self.is_empty() {
             return Vec::new();
         }
-        let shelves = self.shelves.lock();
-        let rows = shelves
-            .shelves
-            .values()
-            .flat_map(|shelf| shelf.rows.values());
-        rows.cloned().collect()
+        self.with(|shelves| {
+            let lots = shelves.lots.values();
+            lots.flat_map(|lot| lot.rows.values()).cloned().collect()
+        })
     }
 }

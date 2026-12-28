@@ -248,7 +248,7 @@ impl Rows for Stored<'_> {
 
 /// Lookup info for `OwnsMany` cascades
 #[derive(Clone)]
-pub(crate) struct OwnsManyLookup {
+pub struct OwnsManyLookup {
     pub(crate) local_type: &'static str,
     pub(crate) foreign_type: &'static str,
     pub(crate) extract_ids: ArrayExtractor,

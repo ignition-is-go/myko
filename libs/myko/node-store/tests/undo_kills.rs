@@ -81,7 +81,7 @@ fn child() {
         world.set("carol", room, "", row).unwrap();
     }
     println!("READY");
-    for n in 0.. {
+    for n in 0..u64::MAX {
         let ((), _unstored) = Operation::run(|| {
             let command = user::command(world.ctx(), "alice", &format!("make{n}"));
             command.emit_set_any_batch(written(n)).unwrap();

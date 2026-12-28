@@ -8,6 +8,7 @@
 #![allow(
     dead_code,
     unused_imports,
+    clippy::needless_pass_by_value,
     clippy::unwrap_used,
     clippy::panic,
     clippy::missing_errors_doc
@@ -501,7 +502,7 @@ impl World {
             s.flush().unwrap();
         }
     }
-    pub fn ctx(&self) -> &Arc<MykoServerContext> {
+    pub const fn ctx(&self) -> &Arc<MykoServerContext> {
         self.server.as_ref().unwrap()
     }
     pub fn at(&self, room: &str) -> Result<Arc<MykoServerContext>, String> {
@@ -542,9 +543,9 @@ impl World {
     }
     pub fn undo(&self, who: &str, u: &str, txs: &[&str]) -> Result<String, String> {
         let ctx = user::command(self.ctx(), who, u);
-        let r = if txs.len() == 1 {
+        let r = if let [tx] = txs {
             UndoTransaction {
-                transaction_id: txs[0].into(),
+                transaction_id: (*tx).into(),
             }
             .execute(ctx)
             .map(|r| r.lost)

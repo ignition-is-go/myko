@@ -16,7 +16,7 @@ use crate::graph::{EdgeRegistration, EntityRef, lacks_end};
 
 /// A keyed row that a write puts into another partition, and the one that
 /// still shows it.
-pub(crate) struct Leaving {
+pub struct Leaving {
     from: Arc<Partition>,
     row: Item,
 }
@@ -103,7 +103,7 @@ impl Partition {
         let mut stand = Vec::with_capacity(rows.len().saturating_sub(lacking.len()));
         for (place, row) in rows.into_iter().enumerate() {
             match lacking.remove(&place) {
-                Some(ends) => self.set_aside(&row, ends),
+                Some(ends) => self.set_aside(&row, &ends),
                 None => stand.push(row),
             }
         }
@@ -112,7 +112,7 @@ impl Partition {
 
     /// Takes an edge out until `ends` are here. One that was written here
     /// since stays.
-    fn set_aside(&self, edge: &Item, ends: Vec<EntityRef>) {
+    fn set_aside(&self, edge: &Item, ends: &[EntityRef]) {
         let Some(partitions) = self.ctx.partitions() else {
             return;
         };
@@ -126,7 +126,7 @@ impl Partition {
             waits = true;
             self.remember(edge, MEventType::DEL);
             let key = Some(self.key.clone());
-            partitions.waiting.put(key, edge, ends.clone());
+            partitions.waiting.put(key, edge, ends.to_vec());
             store.remove(&id)
         }));
         if !waits {
@@ -155,13 +155,16 @@ impl Partition {
             let admitting = self.admitting.read_recursive();
             let _held = self.ctx.registry.hold_row(row.entity_type(), &row.id());
             let newest = self.admitted(&row);
-            if !*admitting || !newest.is_some_and(|newest| Arc::ptr_eq(&newest, &row)) {
+            if !*admitting || newest.is_none_or(|newest| !Arc::ptr_eq(&newest, &row)) {
                 return None;
             }
             self.transit.sent(&row, MEventType::DEL);
             self.remember(&row, MEventType::DEL);
             let here = Arc::clone(self);
-            Some(self.queue(Box::new(move || here.take_sent(&row))))
+            let ticket = self.queue(Box::new(move || here.take_sent(&row)));
+            // A close finds it queued.
+            drop(admitting);
+            Some(ticket)
         });
         if let Some(ticket) = ticket {
             self.dispatch(ticket);
@@ -188,7 +191,7 @@ impl Partition {
                 && is_newest()
                 && !self.has(&end)
             {
-                self.set_aside(&edge, vec![end.clone()]);
+                self.set_aside(&edge, std::slice::from_ref(&end));
             }
         }
     }
