@@ -282,6 +282,25 @@ pub fn take(from: &Place, root: &str, item_type: Option<&str>) -> Value {
     })
 }
 
+/// The same change of access, run beside what is asked next. Its answer is
+/// among [`besides`] once it has one.
+pub fn beside(change: &Value) -> Value {
+    let mut ask = change.clone();
+    if let Some(ask) = ask.as_object_mut() {
+        let kind = ask.insert("do".to_owned(), json!("beside"));
+        ask.insert("beside".to_owned(), kind.unwrap_or_default());
+    }
+    ask
+}
+
+/// The answers to the changes that were asked with [`beside`], in the order
+/// in which they were answered.
+pub fn besides(server: &mut Server) -> Vec<Value> {
+    let answer = server.ask(&json!({ "do": "besides" }));
+    let answers = answer.get("answers").and_then(Value::as_array);
+    answers.cloned().unwrap_or_default()
+}
+
 /// Whether the server says that the node of `other` is connected.
 pub fn is_connected(server: &mut Server, other: &Place) -> bool {
     let health = server.health();

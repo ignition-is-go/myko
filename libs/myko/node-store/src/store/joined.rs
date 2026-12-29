@@ -74,7 +74,9 @@ pub(super) struct Parting {
     ask: Option<u64>,
     /// The grants that the peer is told to write by no more.
     grants: Parted,
-    since: Instant,
+    /// Since when the peer is not connected. `None` while it is: a peer that
+    /// is connected is waited for until it has answered.
+    away: Option<Instant>,
     /// The last entry that the peer wrote under the root, once it answered.
     wrote: Option<u64>,
     /// Whether the peer answered nothing that reads.
@@ -124,11 +126,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
         if std::mem::take(&mut self.soon) {
             return Some(Duration::ZERO);
         }
-        // A change of access that waits for a peer is stated when its time
-        // is over, also when nothing else wakes the thread.
+        // A change of access that waits for a peer that is away is stated
+        // when its time is over, also when nothing else wakes the thread.
         let over = crate::net::part_wait().and_then(|limit| {
-            let left = |parting: &Parting| limit.saturating_sub(parting.since.elapsed());
-            self.parting.iter().map(left).min()
+            let away = self.parting.iter().filter_map(|parting| parting.away);
+            away.map(|away| limit.saturating_sub(away.elapsed())).min()
         });
         let rest = driver.rest();
         Some(over.map_or(rest, |over| rest.min(over)))
@@ -209,6 +211,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// when the commit of this round is stored.
     fn change_access(&mut self) {
         for (change, reply) in std::mem::take(&mut self.access) {
+            self.give_way(&change);
             match self.part(&change) {
                 Ok(Some((peer, root, grants))) => {
                     self.parting.push(Parting {
@@ -218,7 +221,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                         root,
                         ask: None,
                         grants,
-                        since: Instant::now(),
+                        away: None,
                         wrote: None,
                         is_deaf: false,
                     });
@@ -251,6 +254,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 parting.ask = ask;
             }
         }
+        // The time of a peer counts only while it is away. One that is
+        // connected and slow is waited for, so it loses nothing.
+        let connected: BTreeSet<PublicKey> = self.net.hub().connected().collect();
+        let now = Instant::now();
+        for parting in &mut self.parting {
+            if connected.contains(&parting.peer) {
+                parting.away = None;
+            } else {
+                parting.away.get_or_insert(now);
+            }
+        }
         let limit = crate::net::part_wait();
         let node = self.net.node();
         let is_over = |parting: &Parting| {
@@ -258,9 +272,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // A journal that fails says so in the round, and nothing is
             // stated then.
             let has = |wrote: u64| last_of(node, &chain).is_ok_and(|has| has >= wrote);
+            let away = parting.away.map(|away| away.elapsed());
             parting.is_deaf
                 || parting.wrote.is_some_and(has)
-                || limit.is_some_and(|limit| parting.since.elapsed() >= limit)
+                || limit.is_some_and(|limit| away.is_some_and(|away| away >= limit))
         };
         let (over, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parting)
             .into_iter()
@@ -279,9 +294,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     root = %parting.root,
                     answered = ?parting.wrote,
                     has,
-                    "a peer did not answer in time that it heard of a change of its access, or \
-                     this node does not have what the peer wrote until then. The change is \
-                     stated now, and what the peer wrote and this node does not have is cut"
+                    "a peer was away for longer than this node waits for it to hear of a change \
+                     of its access, or it gave no answer that reads. The change is stated now, \
+                     and what the peer wrote and this node does not have is cut"
                 );
             }
             self.offers
@@ -290,6 +305,32 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Ok(()) => self.access_asked.push(parting.reply),
                 Err(why) => drop(parting.reply.send(Err(why))),
             }
+        }
+    }
+
+    /// Ends every change that waits for the peer and is for the same holder
+    /// and the same part of the same root as `change`, which came later. The
+    /// later one counts, so the one that waits is not stated, and whoever
+    /// asked for it is told so. Otherwise a grant that is given while a
+    /// removal waits would be taken away again by that removal.
+    fn give_way(&mut self, change: &AccessChange) {
+        let is_same = |parting: &Parting| {
+            let waits = &parting.change;
+            waits.root == change.root && waits.to == change.to && waits.only == change.only
+        };
+        let (same, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parting)
+            .into_iter()
+            .partition(is_same);
+        self.parting = waiting;
+        for parting in same {
+            // The peer may write by those grants again, unless the later
+            // change takes them away itself.
+            self.offers
+                .parted(&parting.peer, &parting.root, &parting.grants);
+            let why = "this change of access was not made: it waited for the holder, and a \
+                       later change for the same holder and the same part of the root took \
+                       its place. The later one counts";
+            drop(parting.reply.send(Err(why.to_owned())));
         }
     }
 
@@ -338,8 +379,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// asked until it takes the ask, and the change is stated once it has
     /// answered and this node holds what it wrote until then. So no change
     /// that the node was answered for is cut, also when its connection is
-    /// just being made. A node that stays away is waited for no longer than
-    /// [`crate::net::part_wait`] says.
+    /// just being made or its disk is slow. A node that is away is waited
+    /// for no longer than [`crate::net::part_wait`] says, counted from when
+    /// its connection was gone.
     ///
     /// A node whose last grant goes hears of that when it connects again,
     /// which it does at once: the hub ends its connection with the removal.

@@ -3009,7 +3009,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 things.insert(*thing, ty.is_some());
                 counts.write().thing(*thing, ty, is_ours);
                 if !is_ours {
-                    let scopes = write_scopes(hub.node(), root)?;
+                    // No peer has said anything yet, so the statements alone
+                    // say it until one does.
+                    let grants = write_grants(hub.node(), root)?.into_iter();
+                    let scopes: Vec<_> = grants.map(|(_, scope)| scope).collect();
                     let unopened = unopened(hub.node(), root, packages.keys().copied());
                     counts.write().grant(*thing, &scopes, unopened);
                 }
@@ -3269,6 +3272,39 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok(name)
     }
 
+    /// The grant that an entry under `root` rests on: none under a root of
+    /// this store's owner, and under a root of another principal the grant
+    /// that lets this node write the row of `draft`.
+    ///
+    /// The word of the owner's node can be ahead of the statements, in both
+    /// directions. So the entry rests on a grant that the word names and
+    /// that this node holds, and on no other.
+    fn resting(&self, root: &Root, draft: &Draft, id: &str) -> Result<Option<EntryId>, Fault> {
+        if self.counting.counts.read().writes_under(root) {
+            return Ok(None);
+        }
+        let (ty, subject) = (&draft.ty, &draft.subject);
+        let node = self.net.node();
+        let own = NodeId::of_first_key(&node.key());
+        let named = self.offers.writes_by(self.net.hub(), root, ty, subject);
+        let held = if node.copies(root)? {
+            node.write_grants_of(root, &own)?
+        } else {
+            Vec::new()
+        };
+        let grant = held.into_iter().find(|(grant, scope)| {
+            scope.covers(ty, subject) && named.as_ref().is_none_or(|named| named.contains(grant))
+        });
+        let Some((grant, _)) = grant else {
+            return Err(format!(
+                "{ty} {id} is under a root that another principal owns, and no grant lets this \
+                 node write it there now"
+            )
+            .into());
+        };
+        Ok(Some(grant))
+    }
+
     /// Writes the entry for one event. An event that changes nothing makes
     /// one only when somebody else than the row's last writer made it: that
     /// one then relies on the row as it is, and an undo of an earlier change
@@ -3327,27 +3363,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             edit,
             authority: Authority::Relaxed,
         };
-        // Under a root of another principal the entry rests on the grant that
-        // lets this node write it.
-        let resting = if self.counting.counts.read().writes_under(&root) {
-            None
-        } else {
-            let node = self.net.node();
-            let is_copied = node.copies(&root)?;
-            let grant = node.writes_with(&root, &ty, &draft.subject)?;
-            // The owner's node can have told this one to write no more, ahead
-            // of the statement that says so.
-            let is_told = self
-                .offers
-                .lets_write(self.net.hub(), &root, &ty, &draft.subject);
-            let grant = grant.filter(|_| is_copied && is_told);
-            Some(grant.ok_or_else(|| {
-                format!(
-                    "{ty} {id} is under a root that another principal owns, and no grant lets \
-                     this node write it there now"
-                )
-            })?)
-        };
+        let resting = self.resting(&root, &draft, &id)?;
         let (made, written) = self.append(|node| match resting {
             None => node.write_seen_from(root, draft, origin.clone(), group),
             Some(grant) => node.write_seen_under(root, grant, draft, origin.clone(), group),
@@ -4338,8 +4354,9 @@ struct Counting {
     /// taken: a statement of the owner of their root took them out of force.
     refused_own: Vec<counts::OwnOut>,
     /// What the peers of the settings let this store write under the roots
-    /// that they offer. It writes no more than that there.
-    told: BTreeMap<Root, Vec<myko_entry::Scope>>,
+    /// that they offer, with the grants that they name. It writes there by
+    /// those grants alone.
+    told: BTreeMap<Root, Vec<crate::offers::Told>>,
 }
 
 impl Counting {
@@ -4370,10 +4387,14 @@ impl Counting {
         for thing in self.things.keys() {
             let root = Root::Thing(*thing);
             if node.owner_of(&root)? != Some(self.owner) {
-                let mut scopes = write_scopes(node, &root)?;
+                let mut grants = write_grants(node, &root)?;
                 if let Some(told) = self.told.get(&root) {
-                    scopes.retain(|scope| crate::offers::lets(told, scope));
+                    // A grant that the peers name and this node does not hold
+                    // yet lets it write nothing, and so does one that it
+                    // holds and they name no more.
+                    grants.retain(|(id, _)| told.iter().any(|(named, _)| named == id));
                 }
+                let scopes: Vec<_> = grants.into_iter().map(|(_, scope)| scope).collect();
                 let unopened = unopened(node, &root, self.packages.iter().copied());
                 self.counts.write().grant(*thing, &scopes, unopened);
             }
@@ -4434,14 +4455,14 @@ impl Counting {
 
 /// What this node writes under a root of another principal: what its grants
 /// cover, as long as it copies the root.
-fn write_scopes<J: Journal, S: myko_entry::Signer>(
+fn write_grants<J: Journal, S: myko_entry::Signer>(
     node: &Node<J, S>,
     root: &Root,
-) -> Result<Vec<myko_entry::Scope>, JournalError> {
+) -> Result<Vec<(EntryId, myko_entry::Scope)>, JournalError> {
     if !node.copies(root)? {
         return Ok(Vec::new());
     }
-    node.write_scopes(root)
+    node.write_grants_of(root, &NodeId::of_first_key(&node.key()))
 }
 
 /// The parts of a root that this node copies, and `None` for a root that it

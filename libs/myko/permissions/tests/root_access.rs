@@ -25,7 +25,10 @@ use myko_permissions::{
     CredentialScopeMode, GiveRootAccess, MemoryPermissionStorage, OperatorPrincipal,
     PermissionPrincipalKind, Permissions, RemoveRootAccess, bootstrap,
 };
-use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
+use myko_server::{
+    GatewayAccess, MykoServer,
+    router::{route_connection, route_connection_with_auth},
+};
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -176,9 +179,14 @@ impl Drop for Fixture {
     }
 }
 
-/// A server with the project `p1`, an administrator `admin`, and an
-/// application policy that refuses nobody.
 async fn fixture() -> TestResult<Fixture> {
+    fixture_of(true).await
+}
+
+/// A server with the project `p1`, an administrator `admin`, and an
+/// application policy that refuses nobody. Without `sign_in` the server has
+/// its permissions and no way to say who calls.
+async fn fixture_of(sign_in: bool) -> TestResult<Fixture> {
     let storage = Arc::new(MemoryPermissionStorage::new());
     bootstrap(
         storage.as_ref(),
@@ -214,6 +222,9 @@ async fn fixture() -> TestResult<Fixture> {
             let info = runtime.server_info();
             let provider = provider.clone();
             tokio::spawn(async move {
+                if !sign_in {
+                    return route_connection(stream, peer, context, info).await;
+                }
                 route_connection_with_auth(
                     stream,
                     peer,
@@ -421,16 +432,20 @@ fn by_the_server(server: &MykoServer, take: bool) -> Result<(), CommandError> {
     }
 }
 
-/// A command that the server itself runs has no caller, and nobody is asked.
+/// A command that the server itself runs has no caller, and is refused like
+/// every other change of a permission. Code of the server asks the network
+/// itself.
 #[tokio::test]
-async fn the_server_itself_gives_and_takes_access() -> TestResult {
+async fn a_command_that_the_server_itself_runs_is_refused() -> TestResult {
     let f = fixture().await?;
-    by_the_server(&f.server, false).map_err(|error| error.message)?;
-    by_the_server(&f.server, true).map_err(|error| error.message)?;
-    assert_eq!(
-        f.network.changes(),
-        [changed(Some(RootAccessKind::Write)), changed(None)]
-    );
+    for take in [false, true] {
+        let refused = by_the_server(&f.server, take).map_err(|error| error.message);
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    assert_eq!(f.network.changes(), Vec::new());
+    let network = f.server.ctx().network().ok_or("no network")?;
+    network.change_access(&changed(Some(RootAccessKind::Write)))?;
+    assert_eq!(f.network.changes(), [changed(Some(RootAccessKind::Write))]);
     Ok(())
 }
 
@@ -452,4 +467,116 @@ async fn a_server_without_permissions_refuses_both() -> TestResult {
     }
     assert_eq!(network.changes(), Vec::new());
     Ok(())
+}
+
+/// A stock command of the permissions, run inside a command of the
+/// application.
+#[myko::myko_command]
+pub struct DropGroup {
+    pub id: String,
+}
+impl CommandHandler for DropGroup {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        ctx.execute_command(myko_permissions::RemovePermissionGroup {
+            expected_revision: 1,
+            id: self.id.as_str().into(),
+            reason: "x".into(),
+        })?;
+        Ok(())
+    }
+}
+
+/// One command through the MCP tool `execute` over HTTP POST, as a caller
+/// from outside sends it. Whether it went through, and what was answered.
+async fn by_mcp(
+    f: &Fixture,
+    token: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> TestResult<(bool, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let code = format!(
+        "try {{ const r = await myko.command('{name}', {args}); return 'WENT ' + \
+         JSON.stringify(r); }} catch (e) {{ return 'REFUSED ' + e; }}"
+    );
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "execute", "arguments": { "code": code } },
+    })
+    .to_string();
+    let sign = token.map_or_else(String::new, |token| {
+        format!("Authorization: Bearer {token}\r\n")
+    });
+    let request = format!(
+        "POST /myko/mcp HTTP/1.1\r\nHost: {}\r\n{sign}Content-Type: application/json\r\nAccept: \
+         application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: \
+         close\r\n\r\n{body}",
+        f.address,
+        body.len()
+    );
+    let mut tcp = TcpStream::connect(f.address).await?;
+    tcp.write_all(request.as_bytes()).await?;
+    let mut answer = Vec::new();
+    timeout(Duration::from_secs(20), tcp.read_to_end(&mut answer)).await??;
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let said = text.split("\r\n\r\n").last().unwrap_or_default().to_owned();
+    Ok((said.contains("WENT"), said))
+}
+
+/// Each command that changes access to a root, alone and inside a command of
+/// the application, and next to them a stock command of the permissions the
+/// same two ways.
+fn changes_of_permissions() -> [(&'static str, Value); 6] {
+    let group = json!({ "expectedRevision": 1, "id": "none", "reason": "x" });
+    [
+        ("GiveRootAccess", give()),
+        ("RemoveRootAccess", take()),
+        ("ShareRootAccessProject", share(false)),
+        ("ShareRootAccessProject", share(true)),
+        ("RemovePermissionGroup", group),
+        ("DropGroup", json!({ "id": "none" })),
+    ]
+}
+
+/// Nobody of `callers` changes anything, over the websocket or over MCP.
+async fn all_are_refused(f: &Fixture, callers: &[Option<&str>]) -> TestResult {
+    for who in callers {
+        for (name, args) in changes_of_permissions() {
+            let mut socket = connect(f, *who).await?;
+            let by_socket = command(&mut socket, name, args.clone()).await?;
+            assert!(by_socket.is_err(), "{who:?} {name}: {by_socket:?}");
+            let (went, said) = by_mcp(f, *who, name, &args).await?;
+            assert!(!went, "{who:?} {name} over MCP: {said}");
+        }
+    }
+    assert_eq!(f.network.changes(), Vec::new());
+    Ok(())
+}
+
+/// With sign-in, nobody but the administrator changes access, whichever way
+/// the command comes in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_sign_in_only_the_administrator_changes_access() -> TestResult {
+    let f = fixture().await?;
+    all_are_refused(&f, &[Some("writer"), None]).await?;
+    let access = changes_of_permissions().into_iter().take(4);
+    for (name, args) in access {
+        let mut socket = connect(&f, Some("admin")).await?;
+        command(&mut socket, name, args.clone()).await??;
+        let (went, said) = by_mcp(&f, Some("admin"), name, &args).await?;
+        assert!(went, "{name} over MCP: {said}");
+    }
+    assert_eq!(f.network.changes().len(), 8);
+    Ok(())
+}
+
+/// The permissions are attached and nobody can sign in. A request from
+/// outside has no caller then, as a request of the server itself has none.
+/// So nobody changes access, with a token or without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_sign_in_nobody_from_outside_changes_access() -> TestResult {
+    let f = fixture_of(false).await?;
+    all_are_refused(&f, &[None, Some("writer")]).await
 }

@@ -11,22 +11,20 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use myko::{
-    command::{CommandContext, CommandHandler as _, CommandHandlerRegistration},
+    command::{CommandContext, CommandHandlerRegistration},
     prelude::ToValue as _,
     request::RequestContext,
-    server::MykoServerContext,
+    server::{MykoServerContext, RootAccess, RootAccessKind},
 };
 use myko_node_store::NodeStore;
-use myko_permissions::{
-    CredentialScopeMode, GiveRootAccess, MemoryPermissionStorage, Permissions, RemoveRootAccess,
-};
+use myko_permissions::{CredentialScopeMode, MemoryPermissionStorage, Permissions};
 use myko_server::MykoServer;
 use serde_json::{Value, json};
 
@@ -61,39 +59,45 @@ fn stored<R>(ctx: &MykoServerContext, work: impl FnOnce() -> R) -> Result<R, Fai
     Ok(given)
 }
 
+/// Gives or takes access to a root as code of the server does it, with no
+/// caller: it asks the network of the server itself. The commands refuse a
+/// request with no caller.
 fn access(ctx: &MykoServerContext, ask: &Value, give: bool) -> Result<Value, Failure> {
     let field = |field: &str| text(ask, field).map(ToOwned::to_owned);
     let item_type = ask.get("itemType").and_then(Value::as_str);
-    let item_type = item_type.map(ToOwned::to_owned);
-    let name = if give {
-        "GiveRootAccess"
+    let write = ask.get("write").and_then(Value::as_bool).unwrap_or(false);
+    let kind = if write {
+        RootAccessKind::Write
     } else {
-        "RemoveRootAccess"
+        RootAccessKind::Read
     };
-    let command = CommandContext::new(
-        name.into(),
-        ctx.new_server_transaction(),
-        Arc::new(ctx.clone()),
-    );
-    let done = if give {
-        GiveRootAccess {
-            root_type: field("rootType")?,
-            root_id: field("rootId")?,
-            to: field("to")?,
-            write: ask.get("write").and_then(Value::as_bool).unwrap_or(false),
-            item_type,
-        }
-        .execute(command)
-    } else {
-        RemoveRootAccess {
-            root_type: field("rootType")?,
-            root_id: field("rootId")?,
-            to: field("to")?,
-            item_type,
-        }
-        .execute(command)
+    let change = RootAccess {
+        root_type: field("rootType")?,
+        root_id: field("rootId")?,
+        to: field("to")?,
+        access: give.then_some(kind),
+        item_type: item_type.map(ToOwned::to_owned),
     };
-    done.map_err(|error| error.message)?;
+    let network = ctx.network().ok_or("this server is joined to no network")?;
+    network.change_access(&change)?;
+    Ok(json!({}))
+}
+
+/// The answers to the changes of access that were asked with `beside`, in
+/// the order in which they were answered.
+static BESIDE: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// Changes access beside what is asked next, since a change that waits for a
+/// holder is answered late. `besides` gives the answers so far.
+fn beside(ctx: &MykoServerContext, ask: &Value) -> Result<Value, Failure> {
+    let give = text(ask, "beside")? == "give";
+    let (ctx, ask) = (ctx.clone(), ask.clone());
+    std::thread::spawn(move || {
+        let answer =
+            access(&ctx, &ask, give).unwrap_or_else(|why| json!({ "error": why.to_string() }));
+        let mut answers = BESIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        answers.push(answer);
+    });
     Ok(json!({}))
 }
 
@@ -161,6 +165,11 @@ fn answer(server: &MykoServer, store: &NodeStore, ask: &Value) -> Result<Value, 
         "command" => command(&ctx, ask),
         "give" => access(&ctx, ask, true),
         "remove" => access(&ctx, ask, false),
+        "beside" => beside(&ctx, ask),
+        "besides" => {
+            let answers = BESIDE.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(json!({ "answers": *answers }))
+        }
         "health" => Ok(json!({ "health": server.network_health() })),
         "status" => Ok(json!({ "status": format!("{:?}", store.status()) })),
         "interrupted" => {
@@ -214,8 +223,9 @@ fn serve(folder: PathBuf) -> Result<(), Failure> {
             .with_network(myko_network::Network::from_env()?)
             .build(),
     );
-    // Access to a root is given through the permissions, as in a service. The
-    // asks of the test are the server's own, so nobody is asked for a right.
+    // The permissions are attached, as in a service. The asks of the test
+    // are the server's own and have no caller, so they change access through
+    // the network itself.
     let storage = Arc::new(MemoryPermissionStorage::new());
     let permissions = Permissions::new(storage, CredentialScopeMode::LocalGrants);
     permissions.attach(Arc::new(server.ctx()))?;
