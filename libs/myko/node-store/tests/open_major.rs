@@ -506,7 +506,7 @@ fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
     let mut name = vec![OWNER_NOTE];
     name.extend_from_slice(b"opened");
     let strange = [
-        (name, &b"[3,\"myko-node-store 99.0.0\"]"[..]),
+        (name, &b"[4,\"myko-node-store 99.0.0\"]"[..]),
         (vec![0xfe], b"of a kind that this build does not have"),
     ];
     let strange = strange.map(|(name, value)| {
@@ -523,7 +523,7 @@ fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
     for part in [
         "a newer build wrote this store",
         "it is myko-node-store 99.0.0",
-        "format 3",
+        "format 4",
         "nothing is lost",
         "the copy of the folder",
     ] {
