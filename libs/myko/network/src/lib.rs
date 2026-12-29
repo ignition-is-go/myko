@@ -19,13 +19,19 @@
 //!
 //! # What is shared
 //!
-//! A type says `root` in `#[myko_item]` when other rows live under it. The
-//! rows of the types below follow from their relations. Whoever founds a root
-//! owns it and gives other nodes access to it with the stock command, whole
-//! or by type, while everything runs. Access for a principal is not built
-//! yet, and the command refuses it. A node copies what it may
-//! read and shows it, and writes back what it may write. Rows of a type with
-//! no path to a root type never leave the server.
+//! `securable` is the boundary, for access and for what is copied. A type
+//! says nothing else of it in `#[myko_item]`. A row of a securable type with
+//! no securable type above it founds a root with its first write. Every
+//! other row goes with the topmost securable row that its fields lead to. A
+//! field leads to its parent when it has `#[belongs_to(..)]` and is in the
+//! securable tree, or `#[securable_via(Parent)]`, which is for a field that
+//! is no `belongs_to`.
+//!
+//! Whoever founds a root owns it and gives other nodes access to it with the
+//! stock command, whole or by type, while everything runs. Access for a
+//! principal is not built yet, and the command refuses it. A node copies what
+//! it may read and shows it, and writes back what it may write. A row whose
+//! fields lead to no securable row never leaves the server.
 
 #![forbid(unsafe_code)]
 
