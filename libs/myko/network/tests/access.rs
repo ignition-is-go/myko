@@ -32,6 +32,9 @@ fn a_holder_that_was_away_learns_that_its_grant_is_gone() {
     );
     first.ask(&give(&run.second, "p1", true, None));
     second.until("the second may write", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
         second.row("ConnectFile", "f1").is_some() && second.try_ask(&ask).get("error").is_none()
     });
@@ -84,6 +87,9 @@ fn a_holder_that_was_away_learns_that_its_grant_is_gone() {
     first.set("ConnectNote", &note("m1", "p2", "of the later one"));
     first.ask(&give(&run.second, "p2", true, None));
     second.until("the second writes below the later project", |second| {
+        if !knows(second, "p2") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("m2", "p2", "made at the second") });
         second.row("ConnectNote", "m1").is_some() && second.try_ask(&ask).get("error").is_none()
     });
@@ -137,6 +143,9 @@ fn a_grant_for_one_type_goes_while_the_one_for_another_stays() {
     first.ask(&give(&run.second, "p1", true, Some("ConnectNote")));
     first.ask(&give(&run.second, "p1", true, Some("ConnectFile")));
     second.until("the second writes a note and a file", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         let note = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
         let file = json!({ "do": "set", "type": "ConnectFile", "row": file("f2", Some("p1"), "made at the second") });
         second.row("ConnectNote", "n1").is_some()
@@ -205,6 +214,9 @@ fn a_read_grant_over_a_write_grant_takes_the_writing_away() {
     first.set("ConnectNote", &note("n1", "p1", "written at the first"));
     first.ask(&give(&run.second, "p1", true, None));
     second.until("the second may write", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         second.row("ConnectNote", "n1").is_some() && may_write(second, "n2")
     });
     first.until("the first shows what the second made", |first| {
@@ -229,6 +241,9 @@ fn a_read_grant_over_a_write_grant_takes_the_writing_away() {
     // A write grant over the read grant gives the writing back.
     first.ask(&give(&run.second, "p1", true, None));
     second.until("the second may write again", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         may_write(second, "n4")
     });
     first.until("the first shows what the second made then", |first| {
@@ -321,6 +336,9 @@ fn what_a_holder_was_answered_for_before_a_removal_is_with_the_owner() {
     for round in 0..15 {
         first.ask(&give(&run.second, "p1", true, None));
         second.until("the second may write", |second| {
+            if !knows(second, "p1") {
+                return false;
+            }
             try_set(
                 second,
                 "ConnectNote",
@@ -367,6 +385,9 @@ fn a_right_to_write_goes_while_the_holder_writes_and_reads_on() {
     for round in 0..10 {
         first.ask(&give(&run.second, "p1", true, None));
         second.until("the second may write", |second| {
+            if !knows(second, "p1") {
+                return false;
+            }
             try_set(
                 second,
                 "ConnectNote",
@@ -460,7 +481,10 @@ fn a_holder_gives_no_access_to_the_root_of_the_owner() {
     // Also the grant that stands is not its own to give.
     let same = second.try_ask(&give(&run.second, "p1", true, None));
     for told in [&gave, &removed, &same] {
-        let why = told.get("error").map(ToString::to_string).unwrap_or_default();
+        let why = told
+            .get("error")
+            .map(ToString::to_string)
+            .unwrap_or_default();
         assert!(why.contains("another principal owns"), "{told}");
     }
     second.set("ConnectNote", &note("n7", "p1", "still"));
@@ -532,6 +556,9 @@ fn an_owner_that_is_killed_while_it_changes_access_gives_it_again() {
             second.row("ConnectNote", "n1") == Some(note("n1", "p1", &text))
         });
         second.until("the second writes", |second| {
+            if !knows(second, "p1") {
+                return false;
+            }
             try_set(second, "ConnectNote", &note("n2", "p1", &text)).is_ok()
         });
         first.until("the first shows the change of the second", |first| {
@@ -555,6 +582,9 @@ fn a_holder_that_is_killed_after_an_answer_has_what_it_answered_for() {
     for round in 0..8 {
         let id = format!("k{round}");
         second.until("the second may write", |second| {
+            if !knows(second, "p1") {
+                return false;
+            }
             try_set(second, "ConnectNote", &note(&id, "p1", "answered")).is_ok()
         });
         second.kill();
@@ -625,6 +655,9 @@ fn what_a_holder_wrote_in_vain_stays_out_when_access_is_given_again() {
     });
     first.ask(&give(&run.second, "p1", true, None));
     second.until("the second writes again", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         shows(second, "n1") && try_set(second, "ConnectNote", &note("n10", "p1", "after")).is_ok()
     });
     first.until("the first shows the later note", |first| {
@@ -718,6 +751,30 @@ fn what_a_holder_wrote_before_it_heard_that_its_writing_went_is_named() {
     run.end();
 }
 
+/// Access is given on the topmost securable row, and on nothing below it.
+#[test]
+fn a_grant_on_a_row_below_a_securable_one_is_refused() {
+    let run = Run::new("inner");
+    let (mut first, second) = shared(&run);
+    for (ty, id) in [("ConnectNote", "n1"), ("ConnectSecret", "s1")] {
+        let gave = first.try_ask(&json!({
+            "do": "give",
+            "rootType": ty,
+            "rootId": id,
+            "to": run.second.key,
+            "write": true,
+            "itemType": null,
+        }));
+        let why = gave
+            .get("error")
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(why.contains("is no root type"), "{ty}: {gave}");
+    }
+    drop((first, second));
+    run.end();
+}
+
 /// A grant to a principal is refused in plain words until it works.
 #[test]
 fn a_grant_to_a_principal_is_refused() {
@@ -764,6 +821,9 @@ fn the_first_write_after_access_is_given_again_is_with_the_owner() {
         let ids = [format!("g{round}-0"), format!("g{round}-1")];
         for id in &ids {
             second.until("the second may write", |second| {
+                if !knows(second, "p1") {
+                    return false;
+                }
                 try_set(second, "ConnectNote", &note(id, "p1", "s")).is_ok()
             });
         }
@@ -803,6 +863,9 @@ fn a_grant_given_while_a_removal_waits_takes_its_place() {
 
     let mut second = run.second.start(&[&run.first]);
     second.until("the second may write", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         try_set(second, "ConnectNote", &note("n8", "p1", "after both")).is_ok()
     });
     first.until("the first shows it", |first| shows(first, "n8"));

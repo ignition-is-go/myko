@@ -147,14 +147,13 @@ impl AccessTree {
         })
     }
 
-    fn build<'a>(
-        securable: impl Iterator<Item = &'a SecurableRegistration>,
+    /// The edges of each type: its relations that are in the tree, its field
+    /// links, and its joins.
+    fn edges<'a>(
         relations: &(impl Iterator<Item = &'a Relation> + Clone),
         links: impl Iterator<Item = &'a SecurableLinkRegistration>,
         via: impl Iterator<Item = &'a SecurableViaRegistration>,
-        rules: impl Iterator<Item = &'a RowRuleRegistration>,
-    ) -> Self {
-        let securable: BTreeSet<_> = securable.map(|s| s.entity_type).collect();
+    ) -> HashMap<&'static str, Vec<Edge>> {
         let mut edges = HashMap::<_, Vec<_>>::new();
         for relation in relations.clone() {
             if let Relation::BelongsTo {
@@ -212,6 +211,18 @@ impl AccessTree {
                     parent,
                 });
         }
+        edges
+    }
+
+    fn build<'a>(
+        securable: impl Iterator<Item = &'a SecurableRegistration>,
+        relations: &(impl Iterator<Item = &'a Relation> + Clone),
+        links: impl Iterator<Item = &'a SecurableLinkRegistration>,
+        via: impl Iterator<Item = &'a SecurableViaRegistration>,
+        rules: impl Iterator<Item = &'a RowRuleRegistration>,
+    ) -> Self {
+        let securable: BTreeSet<_> = securable.map(|s| s.entity_type).collect();
+        let edges = Self::edges(relations, links, via);
         let mut protected = securable.clone();
         loop {
             let grown: Vec<_> = edges
@@ -370,7 +381,9 @@ impl AccessTree {
     /// Whether each row of `entity_type` with no parent is a root of its own.
     #[must_use]
     pub fn is_root_type(&self, entity_type: &str) -> bool {
-        self.root_types(entity_type).first().is_some_and(|root| *root == entity_type)
+        self.root_types(entity_type)
+            .first()
+            .is_some_and(|root| *root == entity_type)
     }
 
     /// Whether a securable type is at or above `entity_type`.

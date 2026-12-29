@@ -352,7 +352,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 ));
             }
         }
-        let root = match self.counting.counts.read().home(&change.root) {
+        let home = self.counting.counts.read().home(&change.root);
+        let root = match home {
             Some(root @ Root::Thing(_)) => root,
             Some(Root::Principal(_)) => {
                 return Err(format!(

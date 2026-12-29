@@ -472,6 +472,13 @@ pub fn rest(millis: u64) {
     std::thread::sleep(Duration::from_millis(millis));
 }
 
+/// Whether a server has the project `id`. A row that names a project which
+/// the server does not have stays with that server for good, so a holder
+/// writes below a project only once it has it.
+pub fn knows(server: &mut Server, id: &str) -> bool {
+    server.row("ConnectProject", id).is_some()
+}
+
 /// Whether a server shows the note `id`.
 pub fn shows(server: &mut Server, id: &str) -> bool {
     server.row("ConnectNote", id).is_some()
@@ -493,6 +500,9 @@ pub fn shared(run: &Run) -> (Server, Server) {
     first.set("ConnectNote", &note("n1", "p1", "written at the first"));
     first.ask(&give(&run.second, "p1", true, None));
     second.until("the second may write", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         try_set(second, "ConnectNote", &note("n2", "p1", "of the second")).is_ok()
     });
     first.until("the first shows it", |first| shows(first, "n2"));

@@ -436,9 +436,17 @@ struct Contribution {
     migrated: bool,
     /// Whether the owner's voters decided it.
     decided: bool,
-    /// Whether a node on the list of the root's owner wrote it for the owner.
-    by_owner: bool,
+    wrote: Wrote,
     at: (ChainId, Sequence),
+}
+
+/// On whose word a node wrote an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    /// It is on the list of the root's owner, and wrote for the owner.
+    ForOwner,
+    /// A grant lets it.
+    ByGrant,
 }
 
 impl Contribution {
@@ -544,7 +552,10 @@ impl State {
             major,
             migrated,
             decided: decided.is_some(),
-            by_owner: matches!(change.by, ActsBy::Designation(_)),
+            wrote: match change.by {
+                ActsBy::Designation(_) => Wrote::ForOwner,
+                ActsBy::Statement(_) | ActsBy::Grant { .. } => Wrote::ByGrant,
+            },
             at: (record.header().chain(), record.number()),
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
@@ -1224,7 +1235,7 @@ impl<'a> HeldChange<'a> {
     /// and so by no grant.
     #[must_use]
     pub const fn is_by_owner(&self) -> bool {
-        self.by.by_owner
+        matches!(self.by.wrote, Wrote::ForOwner)
     }
 
     /// What it sets `field` to, with `None` for a field that it deletes. `None`

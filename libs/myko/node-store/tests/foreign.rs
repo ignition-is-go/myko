@@ -776,7 +776,11 @@ fn a_row_of_this_node_stays_when_a_peer_sends_one_with_its_type_and_id() {
     accepted(&site.receive(other.entries()));
     over_starts(&mut site, |site, when| {
         for (ty, id) in [("Step", "s"), ("Step", "early"), ("Draft", "d")] {
-            assert_eq!(site.name(ty, id).as_deref(), Some("mine"), "{ty} {id} {when}");
+            assert_eq!(
+                site.name(ty, id).as_deref(),
+                Some("mine"),
+                "{ty} {id} {when}"
+            );
             assert_eq!(site.history(ty, id), ["mine"], "{ty} {id} {when}");
         }
     });
@@ -808,8 +812,14 @@ fn a_parent_changes_only_while_nobody_else_holds_the_root() {
         run.emit_set(&step("t", "p", "n")).unwrap();
     });
     let (p, q) = (site.root_of("Plan", "p"), site.root_of("Plan", "q"));
-    assert_eq!(site.persist(&step("s", "q", "moved"), MEventType::SET), Ok(()));
-    assert_eq!(site.persist(&step("s", "p", "back"), MEventType::SET), Ok(()));
+    assert_eq!(
+        site.persist(&step("s", "q", "moved"), MEventType::SET),
+        Ok(())
+    );
+    assert_eq!(
+        site.persist(&step("s", "p", "back"), MEventType::SET),
+        Ok(())
+    );
     site.flush();
     assert_eq!(site.root_of("Step", "s"), p);
 
@@ -822,10 +832,22 @@ fn a_parent_changes_only_while_nobody_else_holds_the_root() {
             assert!(told.contains("Step s"), "{told}");
         }
         // Under its root, and under a root that nobody else holds.
-        assert_eq!(site.persist(&step("s", "p", "stays"), MEventType::SET), Ok(()));
-        assert_eq!(site.persist(&step("n", "q", "new"), MEventType::SET), Ok(()));
-        assert_eq!(site.persist(&step("n", "p", "moved"), MEventType::SET), Ok(()));
-        assert_eq!(site.persist(&step("n", "q", "back"), MEventType::SET), Ok(()));
+        assert_eq!(
+            site.persist(&step("s", "p", "stays"), MEventType::SET),
+            Ok(())
+        );
+        assert_eq!(
+            site.persist(&step("n", "q", "new"), MEventType::SET),
+            Ok(())
+        );
+        assert_eq!(
+            site.persist(&step("n", "p", "moved"), MEventType::SET),
+            Ok(())
+        );
+        assert_eq!(
+            site.persist(&step("n", "q", "back"), MEventType::SET),
+            Ok(())
+        );
     };
     refused(&site);
     site.flush();

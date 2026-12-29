@@ -173,7 +173,10 @@ fn a_row_is_made_for_each_pair_and_is_under_the_root_of_its_plan() {
     let rows = site.ctx().registry.get(Slot::ENTITY_NAME_STATIC).unwrap();
     for (id, row) in rows.snapshot() {
         let slot = row.as_any().downcast_ref::<Slot>().unwrap();
-        assert_eq!(site.root_of("Slot", &id), site.root_of("Plan", &slot.plan_id));
+        assert_eq!(
+            site.root_of("Slot", &id),
+            site.root_of("Plan", &slot.plan_id)
+        );
     }
     let rows = site.ctx().registry.get(Mark::ENTITY_NAME_STATIC).unwrap();
     for (id, _) in rows.snapshot() {

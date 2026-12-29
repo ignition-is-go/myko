@@ -20,6 +20,12 @@
 //! of its rows is a root then, and a row is not copied with the one that it
 //! names. The permission check reads that link all the same.
 //!
+//! A row keeps the root of its first write. So a row that is written before
+//! the row that it names, or that names it only later, stays under the root
+//! of the node's owner, and a node that is given the other root does not get
+//! it. A store counts such rows and says so in its health. Write the parent
+//! first, and name it in the first write of the row.
+//!
 //! A field leads to a type when it has a `#[belongs_to(..)]` that is in the
 //! tree, or `#[securable_via(Parent)]`. The second one names a row and removes
 //! nothing with it, so the field can be an `Option`. A type that only a join
@@ -159,7 +165,9 @@ fn transient() -> &'static HashSet<&'static str> {
     static LINKED: OnceLock<HashSet<&'static str>> = OnceLock::new();
     LINKED.get_or_init(|| {
         let linked = inventory::iter::<TransientRegistration>.into_iter();
-        linked.map(|registration| registration.entity_type).collect()
+        linked
+            .map(|registration| registration.entity_type)
+            .collect()
     })
 }
 
@@ -184,8 +192,7 @@ pub fn type_kind(entity_type: &str) -> TypeKind {
     let kinds = KINDS.get_or_init(|| {
         let tree = AccessTree::registered();
         let transient = transient();
-        let types = registered_entity_types().into_iter();
-        let types = types.chain(transient.iter().copied());
+        let types = registered_entity_types().chain(transient.iter().copied());
         types
             .map(|ty| (ty, kind_in(tree, transient.contains(ty), ty)))
             .filter(|(_, kind)| *kind != TypeKind::Local)
@@ -282,6 +289,10 @@ mod tests {
             ],
         );
         assert_eq!(faults.len(), 1, "{faults:?}");
-        assert!(faults.iter().all(|fault| fault.contains("`Mark` is stored")));
+        assert!(
+            faults
+                .iter()
+                .all(|fault| fault.contains("`Mark` is stored"))
+        );
     }
 }

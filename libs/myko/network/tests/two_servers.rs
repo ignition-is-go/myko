@@ -33,6 +33,9 @@ fn a_write_grant_sends_the_holders_changes_back() {
     );
     first.ask(&give(&run.second, "p1", true, None));
     second.until("the second may write the note", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n1", "p1", "changed at the second") });
         second.try_ask(&ask).get("error").is_none()
     });
@@ -86,6 +89,9 @@ fn a_write_grant_sends_the_holders_changes_back() {
     first.ask(&give(&run.second, "p2", false, None));
     first.ask(&give(&run.second, "p2", true, Some("ConnectNote")));
     second.until("the second may write a note of the project", |second| {
+        if !knows(second, "p2") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("m1", "p2", "changed at the second") });
         second.row("ConnectNote", "m1").is_some() && second.try_ask(&ask).get("error").is_none()
     });
@@ -128,6 +134,9 @@ fn a_row_below_an_optional_field_is_shared_only_with_a_parent() {
     second.set("ConnectFile", &file("f0", None, "of nobody"));
     // A file of the project, made by the side that does not own the project.
     second.until("the second may write a file of the project", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectFile", "row": file("f1", Some("p1"), "of the project") });
         second.try_ask(&ask).get("error").is_none()
     });
@@ -163,15 +172,19 @@ fn a_row_below_an_optional_field_is_shared_only_with_a_parent() {
     }
     // A file that stays with its server and names a project later is not
     // refused. It stays where it is, and the health of its server says so.
-    assert_eq!(second.health()["notCopied"], json!([]));
+    let not_copied = |server: &mut Server| server.health().get("notCopied").cloned();
+    assert_eq!(not_copied(&mut second), Some(json!([])));
     second.set("ConnectFile", &file("f0", Some("p1"), "of nobody"));
-    let stays = second.health()["notCopied"].clone();
-    assert_eq!(stays[0]["itemType"], "ConnectFile", "{stays}");
-    assert_eq!(stays[0]["rows"], 1, "{stays}");
-    let reason = stays[0]["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("keeps the root"), "{stays}");
+    let stays = not_copied(&mut second).unwrap_or_default();
+    assert_eq!(stays.pointer("/0/itemType"), Some(&json!("ConnectFile")));
+    assert_eq!(stays.pointer("/0/rows"), Some(&json!(1)), "{stays}");
+    let reason = stays.pointer("/0/reason").and_then(Value::as_str);
+    assert!(
+        reason.unwrap_or_default().contains("keeps the root"),
+        "{stays}"
+    );
     second.set("ConnectFile", &file("f0", None, "of nobody"));
-    assert_eq!(second.health()["notCopied"], json!([]));
+    assert_eq!(not_copied(&mut second), Some(json!([])));
     assert_eq!(first.row("ConnectFile", "f0"), None);
     assert_eq!(
         second.row("ConnectFile", "f1"),
@@ -225,6 +238,9 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
     // owner, and one that stays under its own.
     let ask = write_notes("p1", &["b1", "b2", "b3"], "by the holder", "bf", "bs");
     second.until("the second may write under the project", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         second.try_ask(&ask).get("error").is_none()
     });
     assert!(has_written(
@@ -271,6 +287,9 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
     // And a command after the start is taken as before.
     let ask = write_notes("p1", &["b4"], "after the start", "bf", "bs");
     second.until("the second may write again", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         second.try_ask(&ask).get("error").is_none()
     });
     first.until("the first shows the later command", |first| {
@@ -295,6 +314,9 @@ fn a_command_of_a_holder_that_is_stored_in_two_commits_is_stated_and_kept() {
     first.ask(&give(&run.second, "p1", true, None));
     let probe = write_notes("p1", &["c0"], "the grant is here", "cf", "cs");
     second.until("the second may write under the project", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         second.try_ask(&probe).get("error").is_none()
     });
 
@@ -369,6 +391,9 @@ fn a_command_of_a_holder_that_a_kill_cuts_is_named_with_its_rows() {
     first.ask(&give(&run.second, "p1", true, None));
     let probe = write_notes("p1", &["e0"], "the grant is here", "ef", "es");
     second.until("the second may write under the project", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         second.try_ask(&probe).get("error").is_none()
     });
 
@@ -437,6 +462,9 @@ fn a_removed_grant_stops_the_copying_and_hides_the_rows() {
         |second| of_p1.iter().all(|(ty, id)| second.row(ty, id).is_some()),
     );
     second.until("the second may write", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
         second.try_ask(&ask).get("error").is_none()
     });
@@ -522,6 +550,9 @@ fn both_catch_up_after_a_kill_and_a_restart() {
     second.set("ConnectNote", &note("m1", "p2", "written at the second"));
     second.ask(&give(&run.first, "p2", false, None));
     second.until("the second may write under the first's project", |second| {
+        if !knows(second, "p1") {
+            return false;
+        }
         let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
         second.row("ConnectNote", "n1").is_some() && second.try_ask(&ask).get("error").is_none()
     });

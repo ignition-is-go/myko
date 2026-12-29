@@ -44,7 +44,7 @@ securable row that its fields lead to. `myko::item::kind` has the rules.
 | The type | What this store does with its rows |
 |---|---|
 | `securable`, and no other securable type is above it | Founds a root for the row with its first write, and stores the row under it. |
-| A field leads to such a type | Stores a new row under the root of the row that the field names. A new row that names no such row, one that the store does not have, or rows under different roots is stored under the private root. |
+| A field leads to such a type | Stores a new row under the root of the row that the field names. A new row that names no such row, only rows that the store does not have, or rows under different roots is stored under the private root. |
 | None of them | Stores them under the private root of the node. |
 | `transient` | Never gets one. A server hands no write of a transient type to its default store, and this store refuses one that an override brings. |
 

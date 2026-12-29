@@ -551,10 +551,10 @@ fn led(ty: &str, row: &Value, mut home: impl FnMut(&RowKey) -> Option<Under>) ->
             continue;
         };
         led = match (home(&(way.parent.into(), id)), led) {
-            // A parent under the private root decides nothing.
-            (Some(Under::Private), led) => led,
             (None, Led::Nowhere) => Led::Missing,
-            (None, led) => led,
+            // A parent under the private root decides nothing, and neither
+            // does one that is not there beside one that is.
+            (Some(Under::Private) | None, led) => led,
             (Some(under), led) => led.and(under),
         };
     }

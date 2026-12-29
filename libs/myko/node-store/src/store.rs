@@ -17,9 +17,7 @@ use std::{
 use myko::{
     entities::undo::{UndoListChange, UndoPreviewInput},
     identity::UserId,
-    item::{
-        TypeKind, item_origin, item_origin_conflicts, registered_entity_types, type_kind,
-    },
+    item::{TypeKind, item_origin, item_origin_conflicts, registered_entity_types, type_kind},
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
         InterruptedCommand, InterruptedDelete, LogLoad, NetworkHealth, NotLoaded, NotStored,
@@ -2416,8 +2414,9 @@ impl Persister for NodePersister {
         }
         let places = locked(&self.places);
         let counts = self.counts.read();
-        let home = |(ty, id): (&str, &str)| places.home(&counts, &(ty.into(), id.into()));
-        let Some(under) = home(row) else {
+        let under = places.home(&counts, &(row.0.into(), row.1.into()));
+        drop(places);
+        let Some(under) = under else {
             return true;
         };
         // A relation removes a row with its parent wherever each of them is,
@@ -2428,7 +2427,9 @@ impl Persister for NodePersister {
             Under::Private | Under::New(_) => true,
             Under::Thing(thing) => counts.is_ours(&thing),
         };
-        (with.is_some() || is_ours) && !Places::is_closed(&counts, under, row.0)
+        let is_closed = Places::is_closed(&counts, under, row.0);
+        drop(counts);
+        (with.is_some() || is_ours) && !is_closed
     }
 
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {

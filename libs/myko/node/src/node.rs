@@ -484,7 +484,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Ok(owner) = self.engine.owner(root) else {
             return Ok(false);
         };
-        let own: BTreeSet<_> = owner.nodes.members().iter().map(|member| member.node).collect();
+        let own: BTreeSet<_> = owner
+            .nodes
+            .members()
+            .iter()
+            .map(|member| member.node)
+            .collect();
         let holders = self.engine.holders(root);
         Ok(holders.iter().any(|holder| !own.contains(holder)))
     }

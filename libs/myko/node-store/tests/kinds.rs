@@ -554,7 +554,10 @@ fn a_loose_row_that_gets_a_parent_later_stays_with_the_server() {
     close(store, server);
     let found = roots(&folder);
     assert_eq!(root_of(&found, "Sheet", "loose"), 0);
-    assert_eq!(root_of(&found, "Sheet", "placed"), root_of(&found, "Plan", "p"));
+    assert_eq!(
+        root_of(&found, "Sheet", "placed"),
+        root_of(&found, "Plan", "p")
+    );
 
     let (store, server, _) = start(&folder);
     assert_eq!(not_copied(&store), [("Sheet".to_owned(), 1)]);
@@ -583,7 +586,10 @@ fn a_row_between_two_roots_stays_with_the_server() {
     close(store, server);
     let found = roots(&folder);
     assert_eq!(root_of(&found, "Bridge", "across"), 0);
-    assert_eq!(root_of(&found, "Bridge", "within"), root_of(&found, "Plan", "p"));
+    assert_eq!(
+        root_of(&found, "Bridge", "within"),
+        root_of(&found, "Plan", "p")
+    );
 
     let (store, server, _) = start(&folder);
     let ctx = server.ctx();
