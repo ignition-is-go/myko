@@ -500,7 +500,7 @@ fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
     let (_, opened) = notes.iter().find(|(name, _)| name == "opened").unwrap();
     assert_eq!(
         *opened,
-        format!("[2,\"myko-node-store {}\"]", env!("CARGO_PKG_VERSION"))
+        format!("[3,\"myko-node-store {}\"]", env!("CARGO_PKG_VERSION"))
     );
     let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     let mut name = vec![OWNER_NOTE];
@@ -601,7 +601,7 @@ fn eras_that_were_counted_in_the_chain_are_counted_in_the_order_after_a_start() 
         .collect();
     assert_eq!(eras, [(1, 1), (expected, 2)]);
     let (_, opened) = notes.iter().find(|(name, _)| name == "opened").unwrap();
-    assert!(opened.starts_with("[2,"), "{opened}");
+    assert!(opened.starts_with("[3,"), "{opened}");
     // The next start reads them as they are.
     start(&folder, "again");
     assert_eq!(notes_of(&folder), notes);

@@ -70,6 +70,8 @@ pub(super) struct Parting {
     peer: PublicKey,
     root: Root,
     ask: u64,
+    /// The grants that the peer is told to write by no more.
+    grants: Parted,
     since: Instant,
     /// The last entry that the peer wrote under the root, once it answered.
     wrote: Option<u64>,
@@ -199,13 +201,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn change_access(&mut self) {
         for (change, reply) in std::mem::take(&mut self.access) {
             match self.part(&change) {
-                Ok(Some((peer, root, ask))) => {
+                Ok(Some((peer, root, ask, grants))) => {
                     self.parting.push(Parting {
                         change,
                         reply,
                         peer,
                         root,
                         ask,
+                        grants,
                         since: Instant::now(),
                         wrote: None,
                         is_gone: false,
@@ -253,7 +256,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
                      stated now, and what the peer wrote and this node does not have is cut"
                 );
             }
-            self.offers.parted(&parting.peer, &parting.root);
+            self.offers
+                .parted(&parting.peer, &parting.root, &parting.grants);
             match self.change_one(&parting.change) {
                 Ok(()) => self.access_asked.push(parting.reply),
                 Err(why) => drop(parting.reply.send(Err(why))),
@@ -308,7 +312,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
     ///
     /// A node whose last grant goes hears of that when it connects again,
     /// which it does at once: the hub ends its connection with the removal.
-    fn part(&mut self, change: &AccessChange) -> Result<Option<(PublicKey, Root, u64)>, String> {
+    fn part(
+        &mut self,
+        change: &AccessChange,
+    ) -> Result<Option<(PublicKey, Root, u64, Parted)>, String> {
         let To::Node(peer) = &change.to else {
             return Ok(None);
         };
@@ -326,10 +333,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
         let root = planned.root;
         let hub = self.net.hub_mut();
-        let ask = self.offers.part(hub, peer, root, parted);
-        Ok(ask
-            .map_err(|e| e.to_string())?
-            .map(|ask| (*peer, root, ask)))
+        let ask = self.offers.part(hub, peer, root, &parted);
+        let ask = ask.map_err(|error| error.to_string())?;
+        Ok(ask.map(|ask| (*peer, root, ask, parted)))
     }
 
     /// Notes what a peer answered to the word of a change of its access, or
@@ -339,16 +345,22 @@ impl<J: Journal + Send + 'static> Worker<J> {
             if parting.peer != *peer {
                 continue;
             }
-            match answer {
-                None => parting.is_gone = true,
+            let outcome = match answer {
                 Some((ask, _)) if ask != parting.ask => continue,
-                Some((_, Some(Outcome::Body(body)))) => match decode_heads(body) {
-                    Ok(heads) => {
-                        parting.wrote = Some(heads.get(&parting.root).copied().unwrap_or(0))
-                    }
-                    Err(_) => parting.is_gone = true,
-                },
-                Some(_) => parting.is_gone = true,
+                Some((_, outcome)) => outcome,
+                None => None,
+            };
+            // An answer of another form is no answer. The change is stated
+            // then as for a peer that is gone.
+            let heads = match outcome {
+                Some(Outcome::Body(body)) => decode_heads(body).ok(),
+                _ => None,
+            };
+            match heads {
+                Some(heads) => {
+                    parting.wrote = Some(heads.get(&parting.root).copied().unwrap_or(0));
+                }
+                None => parting.is_gone = true,
             }
             self.soon = true;
         }

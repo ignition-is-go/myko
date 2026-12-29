@@ -506,7 +506,8 @@ impl Counts {
     }
 
     fn note_own(&mut self, said: &Said, known: Option<&Known>) {
-        let is_out = said.is_own && !said.is_accepted && said.root != self.private;
+        let is_foreign = said.root != self.private;
+        let is_out = said.is_own && !said.is_accepted && is_foreign;
         let Some(id) = said.id.as_ref().filter(|_| is_out) else {
             if !self.own_out.is_empty() {
                 self.own_out.remove(&said.at);

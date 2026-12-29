@@ -105,8 +105,8 @@ pub fn encode(word: &Word) -> Vec<u8> {
             }
         });
     });
-    let writes: Vec<_> = word.writes.iter().collect();
-    writer.list(&writes, |writer, (root, scopes)| {
+    let written: Vec<_> = word.writes.iter().collect();
+    writer.list(&written, |writer, (root, scopes)| {
         writer.text(&root.to_string());
         let scopes: Vec<_> = scopes.iter().filter(|scope| is_told(scope)).collect();
         writer.list(&scopes, |writer, scope| write_scope(writer, scope));
@@ -390,27 +390,37 @@ impl Offers {
         hub: &mut Hub<J, S>,
         peer: &PublicKey,
         root: Root,
-        parted: Parted,
+        parted: &Parted,
     ) -> Result<Option<u64>, JournalError> {
         if !hub.is_named(peer) {
             return Ok(None);
         }
-        self.parting.entry(*peer).or_default().insert(root, parted);
+        let parting = self.parting.entry(*peer).or_default();
+        parting
+            .entry(root)
+            .or_default()
+            .extend(parted.iter().copied());
         let word = self.word_for(hub, peer)?;
         let ask = hub.ask(peer, KIND, encode(&word));
         if ask.is_some() {
             self.told.insert(*peer, word);
         } else {
-            self.parted(peer, &root);
+            self.parted(peer, &root, parted);
         }
         Ok(ask)
     }
 
-    /// Notes that the statement was written, or will not be. From now on
-    /// what the node holds says what the peer may do under the root.
-    pub fn parted(&mut self, peer: &PublicKey, root: &Root) {
+    /// Notes that the statement that takes the grants of `parted` away was
+    /// written, or will not be. From now on what the node holds says whether
+    /// they let the peer write.
+    pub fn parted(&mut self, peer: &PublicKey, root: &Root, parted: &Parted) {
         if let Some(parting) = self.parting.get_mut(peer) {
-            parting.remove(root);
+            if let Some(grants) = parting.get_mut(root) {
+                grants.retain(|grant| !parted.contains(grant));
+                if grants.is_empty() {
+                    parting.remove(root);
+                }
+            }
             if parting.is_empty() {
                 self.parting.remove(peer);
             }

@@ -311,7 +311,7 @@ fn what_a_holder_was_answered_for_before_a_removal_is_with_the_owner() {
     let run = Run::new("answered");
     let (mut first, mut second) = shared(&run);
     let mut answered = Vec::new();
-    for round in 0..10 {
+    for round in 0..15 {
         first.ask(&give(&run.second, "p1", true, None));
         second.until("the second may write", |second| {
             try_set(
@@ -503,7 +503,7 @@ fn a_third_server_gives_nothing_to_a_holder_whose_grant_went() {
 fn an_owner_that_is_killed_while_it_changes_access_gives_it_again() {
     let run = Run::new("owner-killed");
     let (mut first, mut second) = shared(&run);
-    for round in 0..6_u64 {
+    for round in 0..8_u64 {
         first.send(&take(&run.second, "p1", None));
         rest(round.saturating_mul(3));
         first.kill();
@@ -536,7 +536,7 @@ fn an_owner_that_is_killed_while_it_changes_access_gives_it_again() {
 fn a_holder_that_is_killed_after_an_answer_has_what_it_answered_for() {
     let run = Run::new("holder-killed");
     let (mut first, mut second) = shared(&run);
-    for round in 0..6 {
+    for round in 0..8 {
         let id = format!("k{round}");
         second.until("the second may write", |second| {
             try_set(second, "ConnectNote", &note(&id, "p1", "answered")).is_ok()
@@ -556,7 +556,7 @@ fn a_holder_that_is_killed_after_an_answer_has_what_it_answered_for() {
 fn both_change_one_row_at_once_and_end_the_same() {
     let run = Run::new("one-row");
     let (mut first, mut second) = shared(&run);
-    for round in 0..40 {
+    for round in 0..60 {
         for at in 0..3 {
             let ask = |who: &str| {
                 let text = format!("{who} {round} {at}");
@@ -643,6 +643,59 @@ fn what_a_holder_wrote_in_vain_stays_out_when_access_is_given_again() {
     assert_eq!(named(&mut second), ["ConnectNote n2", "ConnectNote n9"]);
     second.until("the second shows the project after a start", |second| {
         shows(second, "n11")
+    });
+    assert_eq!(all_rows(&mut first), all_rows(&mut second));
+    drop((first, second));
+    run.end();
+}
+
+/// The right to write goes while the holder cannot be reached, and the
+/// right to read stays. What the holder writes before it hears of that does
+/// not count. Nothing of it is lost in silence: the rows are as the owner
+/// has them, and the health and the log of the holder name each of them,
+/// also after a start.
+#[test]
+fn what_a_holder_wrote_before_it_heard_that_its_writing_went_is_named() {
+    let run = Run::new("unheard");
+    let (mut first, second) = shared(&run);
+    second.kill();
+    first.ask(&give(&run.second, "p1", false, None));
+    let mut second = run.second.elsewhere().start(&[]);
+    second.set("ConnectNote", &note("n9", "p1", "made while away"));
+    second.set("ConnectNote", &note("n2", "p1", "changed while away"));
+    second.kill();
+
+    let mut second = run.second.start(&[&run.first]);
+    let counted = |server: &mut Server| {
+        !shows(server, "n9")
+            && server.row("ConnectNote", "n2") == Some(note("n2", "p1", "of the second"))
+    };
+    second.until("the second shows the rows as they count", counted);
+    let named = |second: &mut Server| {
+        let health = second.health();
+        let roots = health.get("roots").and_then(Value::as_array).cloned();
+        not_counted(&roots.unwrap_or_default())
+    };
+    second.until(
+        "the health of the second names what did not count",
+        |second| named(second) == ["ConnectNote n2", "ConnectNote n9"],
+    );
+    assert!(log_names(&run.second, "n9"));
+    assert!(log_names(&run.second, "n2"));
+    let why = refusal(&mut second, "ConnectNote", &note("n3", "p1", "too late"));
+    assert!(why.contains("another principal owns"), "{why}");
+    first.set("ConnectNote", &note("n1", "p1", "of the owner, later"));
+    second.until("the second reads on", |second| {
+        second.row("ConnectNote", "n1") == Some(note("n1", "p1", "of the owner, later"))
+    });
+    assert!(counted(&mut first));
+    assert_eq!(all_rows(&mut first), all_rows(&mut second));
+
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    assert_eq!(named(&mut second), ["ConnectNote n2", "ConnectNote n9"]);
+    second.until("the second shows the project after a start", |second| {
+        shows(second, "n1") && counted(second)
     });
     assert_eq!(all_rows(&mut first), all_rows(&mut second));
     drop((first, second));
