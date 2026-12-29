@@ -866,6 +866,15 @@ impl MykoServerContext {
             .is_none_or(|backend| backend.goes_along(with, row))
     }
 
+    /// Whether the row `missing`, which `named_by` names and which is not
+    /// here, is gone for good. The store of `named_by` says so, see
+    /// [`Persister::is_gone`](super::Persister::is_gone).
+    pub(crate) fn is_gone(&self, missing: (&str, &str), named_by: (&str, &str)) -> bool {
+        self.persisters
+            .resolve(named_by.0)
+            .is_none_or(|backend| backend.is_gone(missing, named_by))
+    }
+
     /// Whether the store would take `item`, which nobody asked for. A type that
     /// is not shared is always tried.
     pub(crate) fn takes_ensured(&self, item: &dyn AnyItem) -> bool {

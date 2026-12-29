@@ -517,6 +517,18 @@ pub trait Persister: Send + Sync + 'static {
         true
     }
 
+    /// Whether the row `missing`, which the row `named_by` names and which is
+    /// not here, is gone for good. Each is a type and an id. The server asks
+    /// before it removes `named_by` for naming a row that is not there.
+    ///
+    /// The default is a store that only this server writes: a row that is
+    /// not there was removed, or never written. A store that gets rows from
+    /// other servers says no for one that can still come, and yes only when
+    /// it holds the removal.
+    fn is_gone(&self, _missing: (&str, &str), _named_by: (&str, &str)) -> bool {
+        true
+    }
+
     /// Write `records` together, durably, only if `guard` still holds in the
     /// shared log, and return once they are committed.
     ///

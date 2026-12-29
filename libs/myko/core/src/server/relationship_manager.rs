@@ -1322,7 +1322,10 @@ impl RelationshipManager {
     /// (`Origin::Cascade` + DEL descends — see `MykoServerContext::apply_effects`),
     /// so deleting a parent removes its whole subtree without a restart. This
     /// sweep remains only for the "child written with an FK to a never-existent
-    /// parent" case. We deliberately do **not** delete such orphans eagerly on
+    /// parent" case. A store that gets rows from other servers keeps such a
+    /// child until it holds the removal of the parent
+    /// ([`Persister::is_gone`](super::Persister::is_gone)): there the parent
+    /// can come after the child. We deliberately do **not** delete such orphans eagerly on
     /// the child's SET: under out-of-order / eventually-consistent ingestion a
     /// child can legitimately arrive before its parent, so eager deletion would
     /// be data loss. The sweep runs at boot, once ordering has settled.
@@ -1376,7 +1379,10 @@ impl RelationshipManager {
                             || ctx.exists_unloaded(lookup.foreign_type, &fk_value)
                         {
                             valid_count = valid_count.saturating_add(1);
-                        } else if ctx.goes_along(None, (child_type, &child.id())) {
+                        } else if ctx
+                            .is_gone((lookup.foreign_type, &fk_value), (child_type, &child.id()))
+                            && ctx.goes_along(None, (child_type, &child.id()))
+                        {
                             debug!(
                                 "RelationshipManager: ORPHAN {} {} has FK '{}' but parent {} not found (have {} parent IDs)",
                                 child_type,
