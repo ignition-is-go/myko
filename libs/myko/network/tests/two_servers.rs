@@ -881,7 +881,7 @@ fn a_start_removes_a_row_below_a_project_that_was_removed() {
 
     first.kill();
     let mut first = run.first.start(&[&run.second]);
-    assert_eq!(first.health()["on"], json!(true));
+    assert_eq!(first.health().get("on"), Some(&json!(true)));
     assert!(
         !shows(&mut first, "n1"),
         "a row below a removed project stayed"
