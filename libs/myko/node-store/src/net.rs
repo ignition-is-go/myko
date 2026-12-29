@@ -249,15 +249,29 @@ impl Shared {
     }
 }
 
-/// How long the owner of a root waits for a peer to hear that it may write
-/// less under the root, in milliseconds.
+/// How long the owner of a root waits for a peer that is away to hear that
+/// it may write less under the root, in milliseconds.
 ///
 /// The owner asks the peer to write no more and takes what it wrote until
-/// then. A peer that is not connected is asked as soon as it is. The
-/// statement that takes the right away is written when the peer has
-/// answered, or after this time. 0 is no limit: the owner waits until the
-/// peer has answered, also while the peer is away, and the change of access
-/// is not answered before.
+/// then. The statement that takes the right away is written when the peer
+/// has answered and the owner has what it wrote.
+///
+/// A peer that is connected is waited for until then, however slow it is, so
+/// it loses nothing that it was answered for. This time counts only while
+/// the peer is not connected, from when its connection was gone, and it
+/// starts again when the peer was back in between. A peer that is not
+/// connected is asked as soon as it is. After this time the statement is
+/// written without the peer, and what the peer wrote and the owner does not
+/// have does not count.
+///
+/// A peer whose process hangs is away once its connection is lost. That is
+/// when the connection was silent for as long as the idle time of the
+/// network says, `MYKO_NETWORK_IDLE_MS`, which is 10 seconds when it is not
+/// set. So such a peer is cut that idle time plus this time after it stopped.
+/// With an idle time of 0 it is away only when the transport gives up.
+///
+/// 0 is no limit: the owner waits until the peer has answered, also while
+/// the peer is away, and the change of access is not answered before.
 pub const PART_WAIT_ENV: &str = "MYKO_NETWORK_PART_WAIT_MS";
 
 /// What [`PART_WAIT_ENV`] is when it is not set.

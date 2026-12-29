@@ -241,14 +241,21 @@ fn a_read_grant_over_a_write_grant_takes_the_writing_away() {
     run.end();
 }
 
-/// The holder is stopped for a while when its last grant goes, and goes on.
+/// The holder hangs when its last grant goes. It is away once its connection
+/// is lost, which the idle time of the network decides, and from then on it
+/// is waited for as a holder that is away. It learns of the removal when it
+/// goes on.
 #[test]
-fn a_holder_that_does_not_answer_learns_of_the_removal_when_it_goes_on() {
-    let run = Run::new("slow");
+fn a_holder_that_hangs_is_away_once_its_connection_is_lost() {
+    let run = Run::new("hangs");
     let (mut first, mut second) = shared(&run);
     signal(&second, "-STOP");
+    let since = std::time::Instant::now();
     first.ask(&take(&run.second, "p1", None));
-    rest(1000);
+    // Longer than a holder that is away is waited for: the connection was
+    // there for a while yet.
+    assert!(since.elapsed() > std::time::Duration::from_secs(4));
+    assert_eq!(not_answered(&run.first).len(), 1);
     signal(&second, "-CONT");
     second.until("the second shows nothing of the project", |second| {
         !shows(second, "n1") && !shows(second, "n2")
@@ -322,7 +329,10 @@ fn what_a_holder_was_answered_for_before_a_removal_is_with_the_owner() {
             .is_ok()
         });
         first.send(&take(&run.second, "p1", None));
-        let (written, _) = write_until_refused(&mut second, round);
+        let (mut written, _) = write_until_refused(&mut second, round);
+        // The first write of the round was answered too. It came right after
+        // the grant, when the word of the owner can be ahead of the grant.
+        written.push(format!("s{round}"));
         let taken = first.next();
         assert!(taken.get("error").is_none(), "{taken}");
         // The removal is stated after the owner has what the holder wrote,
@@ -730,6 +740,102 @@ fn a_grant_to_a_principal_is_refused() {
     // The node of that principal can be given it.
     first.ask(&give(&run.second, "p1", false, None));
     second.until("the second shows the project", |second| shows(second, "n1"));
+    drop((first, second));
+    run.end();
+}
+
+/// Access is taken and given again, round after round. The first write that
+/// the holder is answered for after that, and the next one, are with the
+/// owner: a write rests on the grant that the owner's word names, and never
+/// on the one that went before.
+#[test]
+fn the_first_write_after_access_is_given_again_is_with_the_owner() {
+    let run = Run::new("regive");
+    let (mut first, mut second) = shared(&run);
+    for round in 0..12 {
+        first.ask(&take(&run.second, "p1", None));
+        first.ask(&give(&run.second, "p1", true, None));
+        let ids = [format!("g{round}-0"), format!("g{round}-1")];
+        for id in &ids {
+            second.until("the second may write", |second| {
+                try_set(second, "ConnectNote", &note(id, "p1", "s")).is_ok()
+            });
+        }
+        first.until(
+            "the first shows what the second was answered for",
+            |first| {
+                let there = notes_of(first);
+                ids.iter().all(|id| there.contains(id))
+            },
+        );
+    }
+    assert_eq!(not_answered(&run.first), Vec::<String>::new());
+    drop((first, second));
+    run.end();
+}
+
+/// A grant is given while the removal before it still waits for the holder,
+/// which is away. The later change counts: the holder has the grant when it
+/// is back, and whoever asked for the removal is told that it was not made.
+#[test]
+fn a_grant_given_while_a_removal_waits_takes_its_place() {
+    let run = Run::new("place");
+    let (mut first, second) = shared(&run);
+    second.kill();
+    first.ask(&beside(&take(&run.second, "p1", None)));
+    rest(200);
+    assert_eq!(besides(&mut first), Vec::<Value>::new());
+    first.ask(&give(&run.second, "p1", true, None));
+    let mut answers = Vec::new();
+    first.until("the removal that waited is answered", |first| {
+        answers = besides(first);
+        !answers.is_empty()
+    });
+    let why = answers.first().and_then(|answer| answer.get("error"));
+    let why = why.and_then(Value::as_str).unwrap_or_default();
+    assert!(why.contains("a later change"), "{answers:?}");
+
+    let mut second = run.second.start(&[&run.first]);
+    second.until("the second may write", |second| {
+        try_set(second, "ConnectNote", &note("n8", "p1", "after both")).is_ok()
+    });
+    first.until("the first shows it", |first| shows(first, "n8"));
+    // Long after the time that the removal would have waited, it still does.
+    rest(2500);
+    second.set("ConnectNote", &note("n9", "p1", "still"));
+    first.until("the first shows it", |first| shows(first, "n9"));
+    assert_eq!(not_answered(&run.first), Vec::<String>::new());
+    drop((first, second));
+    run.end();
+}
+
+/// A holder that is connected and does not answer is waited for, longer than
+/// a holder that is away would be. Nothing that it was answered for is cut,
+/// and the removal is made when it goes on.
+#[test]
+fn a_connected_holder_that_is_slow_is_waited_for() {
+    let run = Run::new("slow");
+    let (mut first, mut second) = shared(&run);
+    second.set("ConnectNote", &note("n3", "p1", "answered before"));
+    signal(&second, "-STOP");
+    first.ask(&beside(&take(&run.second, "p1", None)));
+    // Twice the time that a holder that is away is waited for, and less than
+    // the time after which a silent connection counts as lost.
+    rest(4500);
+    assert_eq!(besides(&mut first), Vec::<Value>::new());
+    signal(&second, "-CONT");
+    first.until("the removal is answered", |first| {
+        !besides(first).is_empty()
+    });
+    assert_eq!(besides(&mut first), [json!({})]);
+    first.until(
+        "the first shows what the second was answered for",
+        |first| shows(first, "n3"),
+    );
+    assert_eq!(not_answered(&run.first), Vec::<String>::new());
+    second.until("the second writes no more", |second| {
+        try_set(second, "ConnectNote", &note("n4", "p1", "late")).is_err()
+    });
     drop((first, second));
     run.end();
 }
