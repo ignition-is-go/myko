@@ -240,6 +240,20 @@ pub struct Counts {
     left: HashMap<Written, u64>,
     /// How many of them there are for each reason.
     reasons: BTreeMap<Reason, u64>,
+    /// The entries of this store under a root of somebody else that the node
+    /// does not accept, by their position. The store was answered for each
+    /// when it wrote it, and a statement of the owner took it out of force.
+    own_out: BTreeMap<u64, OwnOut>,
+    /// Those that are new since [`Self::take_own_out`] was last asked.
+    own_fresh: Vec<u64>,
+}
+
+/// A change that this store wrote and that does not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnOut {
+    pub root: Root,
+    pub row: RowKey,
+    pub entry: EntryId,
 }
 
 fn known(ty: &TypeName) -> Option<Known> {
@@ -285,6 +299,8 @@ impl Counts {
             out: HashMap::new(),
             left: HashMap::new(),
             reasons: BTreeMap::new(),
+            own_out: BTreeMap::new(),
+            own_fresh: Vec::new(),
         }
     }
 
@@ -476,12 +492,45 @@ impl Counts {
         *root == self.private && is_own && self.known(ty).is_none_or(|known| known.shared.is_none())
     }
 
+    /// The changes of this store under roots of others that do not count.
+    pub fn own_out(&self) -> impl Iterator<Item = &OwnOut> {
+        self.own_out.values()
+    }
+
+    /// Those that came since this was last asked.
+    pub fn take_own_out(&mut self) -> Vec<OwnOut> {
+        let fresh = std::mem::take(&mut self.own_fresh).into_iter();
+        fresh
+            .filter_map(|at| self.own_out.get(&at).cloned())
+            .collect()
+    }
+
+    fn note_own(&mut self, said: &Said, known: Option<&Known>) {
+        let is_out = said.is_own && !said.is_accepted && said.root != self.private;
+        let Some(id) = said.id.as_ref().filter(|_| is_out) else {
+            if !self.own_out.is_empty() {
+                self.own_out.remove(&said.at);
+            }
+            return;
+        };
+        let name = known.map_or_else(|| Arc::clone(&said.ty.name), |known| Arc::clone(&known.now));
+        let out = OwnOut {
+            root: said.root,
+            row: (name, Arc::clone(id)),
+            entry: said.entry,
+        };
+        if self.own_out.insert(said.at, out).is_none() {
+            self.own_fresh.push(said.at);
+        }
+    }
+
     /// Takes one stored change, or takes it again when it is on another shelf.
     /// `turned` gets the entries that the node has to leave out or take in.
     pub fn take(&mut self, said: Said, turned: &mut Turned) {
         let named = self.named(&said.ty);
         let known = self.known(&said.ty);
         let written = said.id.as_ref().map(|id| (named, Arc::clone(id)));
+        self.note_own(&said, known.as_ref());
         let alone = self.alone(&said, known.as_ref());
         let row = known
             .as_ref()

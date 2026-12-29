@@ -809,6 +809,11 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 Event::Answered { peer, ask, outcome } => {
                     if let Some(sender) = self.waiting.remove(&(peer, ask)) {
                         sender.send(outcome).ok();
+                    } else {
+                        // Whoever steps the hub asked it directly, and reads
+                        // the answer among the events.
+                        let event = Event::Answered { peer, ask, outcome };
+                        self.shared.readers.send(&event, false);
                     }
                 }
                 Event::Closed {

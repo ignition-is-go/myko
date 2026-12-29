@@ -26,6 +26,7 @@ use myko_peer::{Event, Outcome};
 
 use super::{Gate, Looked, NodeKey, StoreHub, StoreNode, Worker};
 use crate::{
+    counts::RowKey,
     grouped::Shared,
     net::{AccessChange, Asked, Asks, Driver, JoinFor, Net, Start, To},
     offers::{Parted, decode_heads, last_of},
@@ -83,8 +84,6 @@ struct Planned {
     scope: Scope,
     /// The grants of the holder for the scope that the change takes away.
     removes: Vec<(EntryId, Access)>,
-    /// Whether the holder has a grant for another scope under the root.
-    has_others: bool,
     /// Whether the grant that the change gives stands already.
     stands: bool,
 }
@@ -134,6 +133,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
         let followed = self.offers.follow(self.net.hub_mut())?;
         self.health_due |= followed.is_told || !followed.dropped.is_empty();
+        if followed.is_told || !followed.dropped.is_empty() {
+            self.note_gone()?;
+        }
         if followed.is_told || !followed.is_empty() {
             self.soon = true;
             self.reshown.extend(followed.changed);
@@ -238,12 +240,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.soon |= !waiting.is_empty();
         self.parting = waiting;
         for parting in over {
-            if parting.wrote.is_none() {
+            let chain = ChainId::of(&parting.peer, &parting.root);
+            let has = last_of(self.net.node(), &chain).unwrap_or(0);
+            if parting.wrote.is_none_or(|wrote| has < wrote) {
                 tracing::warn!(
                     peer = %parting.peer,
                     root = %parting.root,
-                    "a peer did not answer that it heard of a change of its access. The change \
-                     is stated now, and what the peer wrote and this node does not have is cut"
+                    answered = ?parting.wrote,
+                    has,
+                    "a peer did not answer in time that it heard of a change of its access, or \
+                     this node does not have what the peer wrote until then. The change is \
+                     stated now, and what the peer wrote and this node does not have is cut"
                 );
             }
             self.offers.parted(&parting.peer, &parting.root);
@@ -287,7 +294,6 @@ impl<J: Journal + Send + 'static> Worker<J> {
             .collect();
         Ok(Planned {
             root,
-            has_others: held().any(|(_, grant)| !same(grant)),
             stands: held().any(|(_, grant)| same(grant) && Some(grant.access) == change.access),
             holder,
             scope,
@@ -295,10 +301,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
         })
     }
 
-    /// Asks a node to take the word of what `change` leaves it, when the
-    /// change takes its last grant under the root or a right to write, and
-    /// it is connected. The change is stated once the node has answered and
-    /// this node holds what it wrote until then.
+    /// Asks a node to write no more by the grants that `change` takes away,
+    /// when one of them lets it write and it is connected. The change is
+    /// stated once the node has answered and this node holds what it wrote
+    /// until then. So no change that the node was answered for is cut.
+    ///
+    /// A node whose last grant goes hears of that when it connects again,
+    /// which it does at once: the hub ends its connection with the removal.
     fn part(&mut self, change: &AccessChange) -> Result<Option<(PublicKey, Root, u64)>, String> {
         let To::Node(peer) = &change.to else {
             return Ok(None);
@@ -308,18 +317,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
         let planned = self.plan(change)?;
         let writes = planned.removes.iter();
-        let writes: BTreeSet<_> = writes
+        let parted: Parted = writes
             .filter(|(_, access)| access.allows(Access::Write))
             .map(|(id, _)| *id)
             .collect();
-        let parted =
-            if change.access.is_none() && !planned.has_others && !planned.removes.is_empty() {
-                Parted::Reading
-            } else if !writes.is_empty() {
-                Parted::Writing(writes)
-            } else {
-                return Ok(None);
-            };
+        if parted.is_empty() {
+            return Ok(None);
+        }
         let root = planned.root;
         let hub = self.net.hub_mut();
         let ask = self.offers.part(hub, peer, root, parted);
@@ -404,7 +408,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // Nobody shows them. The load does, at the next start.
             self.again.clear();
             self.reshown.clear();
+            self.taken_back.clear();
             return Ok(());
+        }
+        let mut back = std::mem::take(&mut self.taken_back);
+        back.extend(
+            self.again
+                .extract_if(.., |row| self.refused_rows.contains(row)),
+        );
+        let back = self.stored(back)?;
+        if !back.is_empty() {
+            self.gate.net.show(back);
         }
         for row in std::mem::take(&mut self.again) {
             let home = self.counting.counts.read().home(&row);
@@ -479,6 +493,91 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok(())
     }
 
+    /// Each of `rows` as the store holds it now: a SET with its fields, or a
+    /// DEL for one that it does not hold or does not show.
+    fn stored(&self, rows: BTreeSet<RowKey>) -> Result<Vec<MEvent>, JournalError> {
+        let node = self.net.node();
+        let mut events = Vec::new();
+        for (name, id) in rows {
+            let removed = || {
+                let item = serde_json::json!({ "id": &*id });
+                let mut event = MEvent::set_from_value(&name, item, &self.source);
+                event.change_type = MEventType::DEL;
+                event
+            };
+            // A row that is not under a shared root is under the private one,
+            // if the store holds it at all.
+            let home = self
+                .counting
+                .counts
+                .read()
+                .home(&(Arc::clone(&name), Arc::clone(&id)));
+            let home = home.or_else(|| self.counting.roots.first().copied());
+            let (Some(root), Some(origin)) = (home, item_origin(&name)) else {
+                events.push(removed());
+                continue;
+            };
+            let ty = TypeName::new(origin.package, &name, 0);
+            let seen = Looked {
+                packages: &self.packages,
+                held: &self.packages_held,
+                kept: &self.kept,
+                is_ours: node.owner_of(&root)? == Some(self.owner),
+                wanted: super::wanted_of(node, &root)?,
+            };
+            let row = if seen.shows(&ty) {
+                seen.row(node, root, &ty, &id).map_err(failed)?.row
+            } else {
+                None
+            };
+            events.push(match row {
+                Some(Ok(row)) => MEvent::set_from_value(&name, row, &self.source),
+                _ => removed(),
+            });
+        }
+        Ok(events)
+    }
+
+    /// Keeps what the owners' nodes said of the roots that this node may read
+    /// no more, and logs each row that this node changed there in vain. A
+    /// root that is copied again is no longer among them: the statements say
+    /// from then on which change counts.
+    fn note_gone(&mut self) -> Result<(), JournalError> {
+        let node = self.net.node();
+        let mut edits = Vec::new();
+        for (root, taken) in self.offers.gone() {
+            if self.gone.get(root) == Some(taken) {
+                continue;
+            }
+            tracing::warn!(%root, "the owner of a root lets this node read it no more. Nothing of the root is shown");
+            for (ty, id) in not_taken(node, root, *taken)? {
+                tracing::warn!(
+                    r#type = %ty,
+                    %id,
+                    %root,
+                    "a change that this node wrote under a root of somebody else does not count: \
+                     the owner took the access away before a node of the owner had the change. \
+                     The change stays in the journal"
+                );
+            }
+            edits.push((*root, Some(*taken)));
+        }
+        for root in self.gone.keys() {
+            if node.copies(root)? {
+                edits.push((*root, None));
+            }
+        }
+        for (root, taken) in edits {
+            match taken {
+                Some(taken) => self.gone.insert(root, taken),
+                None => self.gone.remove(&root),
+            };
+            self.gone_notes.push(crate::forms::gone_note(&root, taken));
+            self.health_due = true;
+        }
+        Ok(())
+    }
+
     /// Says what the node knows of its peers and of the roots it copies.
     pub(super) fn say_health(&self) -> Result<(), JournalError> {
         let hub = self.net.hub();
@@ -502,11 +601,21 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 continue;
             }
             let own = node.owner_of(&root)? == Some(self.owner);
-            let gone = self.offers.gone().get(&root).filter(|_| !own);
-            let not_taken = match gone {
-                Some(taken) => not_taken(node, &root, *taken)?,
-                None => Vec::new(),
-            };
+            let gone = self.gone.get(&root).filter(|_| !own);
+            let mut not_counted = BTreeSet::new();
+            if let Some(taken) = gone {
+                let why = "the owner of the root took the access away before a node of the owner \
+                           had it";
+                for (ty, id) in not_taken(node, &root, *taken)? {
+                    not_counted.insert(format!("{ty} {id}: {why}"));
+                }
+            }
+            for out in self.counting.counts.read().own_out() {
+                if out.root == root {
+                    let (ty, id) = &out.row;
+                    not_counted.insert(format!("{ty} {id}: {}", self.why_out(&out.entry)));
+                }
+            }
             health.roots.push(RootHealth {
                 root: root.to_string(),
                 root_type: node.thing_type(&root)?.map(|ty| ty.name.to_string()),
@@ -514,7 +623,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 complete: own,
                 reason: gone.map(|_| "its owner lets this node read it no more".to_owned()),
                 withdrawn: gone.is_some(),
-                not_taken,
+                not_counted: not_counted.into_iter().collect(),
                 ..RootHealth::default()
             });
         }
@@ -551,12 +660,12 @@ fn remove<J: Journal + Send + 'static>(
 }
 
 /// The rows that this node changed under the root after entry `taken` of its
-/// chain there, as `Type id`, each once.
+/// chain there, each once by the name of its type and its id.
 fn not_taken<J: Journal>(
     node: &StoreNode<J>,
     root: &Root,
     taken: u64,
-) -> Result<Vec<String>, JournalError> {
+) -> Result<BTreeSet<RowKey>, JournalError> {
     let chain = ChainId::of(&node.key(), root);
     let mut rows = BTreeSet::new();
     let mut next = taken.checked_add(1).and_then(Sequence::new);
@@ -573,12 +682,12 @@ fn not_taken<J: Journal>(
                 && &*change.ty.package != CONTROL
                 && let Subject::Entity(id) = &change.subject
             {
-                rows.insert(format!("{} {id}", change.ty.name));
+                rows.insert((Arc::clone(&change.ty.name), Arc::clone(id)));
             }
         }
         next = number.get().checked_add(1).and_then(Sequence::new);
     }
-    Ok(rows.into_iter().collect())
+    Ok(rows)
 }
 
 /// What a change of access is for: the whole root, or one type.

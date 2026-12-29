@@ -35,7 +35,7 @@ use myko_entry::{
     NodeList, Opened, Payload, PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signature,
     Signer, Signs, Subject, ThingId, TypeName, Unverified, WallTime,
 };
-use myko_journal::{Journal, JournalError, Position, Record};
+use myko_journal::{Journal, JournalError, NoteEdit, Position, Record};
 use myko_journal_redb::RedbJournal;
 use myko_node::{
     Build, Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Verdict, WriteError,
@@ -2820,6 +2820,19 @@ struct Worker<J: Journal> {
     soon: bool,
     /// Rows of peers that the server passed over and asks for again.
     again: Vec<counts::RowKey>,
+    /// Rows with a write that the node refused after the server took it. The
+    /// server is handed each as the store holds it, so that it shows nothing
+    /// that is not stored.
+    taken_back: BTreeSet<counts::RowKey>,
+    /// Those rows, until a later write of the row is stored. The server asks
+    /// for one again when it passed it over.
+    refused_rows: BTreeSet<counts::RowKey>,
+    /// The roots that their owners let this node read no more, each with the
+    /// number of the last entry of this node there that the owner's node
+    /// took. It is kept in notes, so a start knows it before any peer speaks.
+    gone: BTreeMap<Root, u64>,
+    /// The notes of it that the next commit stores.
+    gone_notes: Vec<NoteEdit>,
     /// Roots of which everything shown is read again.
     reshown: BTreeSet<Root>,
     /// Changes of access that wait for the next commit, and who asked.
@@ -3036,9 +3049,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
             touched: BTreeSet::new(),
             stated: false,
             packages: packages.keys().copied().collect(),
+            refused_own: Vec::new(),
             told: BTreeMap::new(),
         };
         counting.count(hub.node_mut())?;
+        let gone = forms::gone(&opener.journal)?;
         let history = opening.open(&opener.journal).map_err(StartError::History)?;
         let rows = rows(hub.node(), &counting.roots, packages, &held, &kept)?;
         let left_out = left_out(&held, &kept, &rows);
@@ -3093,6 +3108,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 round_due: false,
                 soon: false,
                 again: Vec::new(),
+                taken_back: BTreeSet::new(),
+                refused_rows: BTreeSet::new(),
+                gone,
+                gone_notes: Vec::new(),
                 reshown: BTreeSet::new(),
                 access: Vec::new(),
                 access_asked: Vec::new(),
@@ -3695,7 +3714,38 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn take_in(&mut self) -> Result<(), JournalError> {
         let changed = self.counting.count(self.net.node_mut())?;
         self.changes_lists |= changed;
+        for out in std::mem::take(&mut self.counting.refused_own) {
+            let (ty, id) = &out.row;
+            tracing::warn!(
+                r#type = %ty,
+                %id,
+                root = %out.root,
+                why = %self.why_out(&out.entry),
+                "a change that this node wrote under a root of somebody else does not count. \
+                 The change stays in the journal, and the row is shown as it counts"
+            );
+            self.taken_back.insert(out.row);
+            self.health_due = true;
+        }
         Ok(())
+    }
+
+    /// Why the node does not accept an entry that this store wrote.
+    fn why_out(&self, entry: &EntryId) -> String {
+        use myko_node::{Lapse, Verdict};
+        let standing = self.net.node().standing_of(entry).ok().flatten();
+        match standing.map(|standing| standing.verdict) {
+            Some(Verdict::NotInForce(Lapse::Removed { .. })) => {
+                "the owner of the root took the right to write it away before a node of the \
+                 owner had it"
+                    .to_owned()
+            }
+            Some(Verdict::NotInForce(Lapse::Expired { .. })) => {
+                "the right to write it had ended".to_owned()
+            }
+            Some(verdict) => format!("the node says {verdict:?}"),
+            None => "the node does not know the entry".to_owned(),
+        }
     }
 
     /// The answer to an entry that has the key of this node and that the node
@@ -3846,6 +3896,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
         for write in batch.writes.iter().skip(self.built) {
             self.gate.works();
             let written = self.write(write, by, group);
+            if let Some(row) = row_of(&write.record.event) {
+                if matches!(written, Err(Fault::Refused(_))) {
+                    self.taken_back.insert(row.clone());
+                    self.refused_rows.insert(row);
+                } else if written.is_ok() && !self.refused_rows.is_empty() {
+                    self.refused_rows.remove(&row);
+                }
+            }
             self.or_refused(written, by)?;
             self.built = self.built.saturating_add(1);
             self.taken = self.taken.saturating_add(1);
@@ -3966,7 +4024,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn store(&mut self) -> Result<(), Fault> {
         let started = Instant::now();
         let notes = self.seen_forms.iter().map(Mark::note);
-        let notes = match notes.collect::<Result<Vec<_>, String>>() {
+        let mut notes = match notes.collect::<Result<Vec<_>, String>>() {
             Ok(notes) => notes,
             Err(why) => {
                 self.seen_forms.clear();
@@ -3980,12 +4038,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.answer_access(&Err("the store could not write it".to_owned()));
         }
         peers?;
+        notes.extend(self.gone_notes.iter().cloned());
         let flushed = self.opener.journal.flush_records(notes);
         self.committing = self.committing.saturating_add(started.elapsed());
         if flushed.is_err() {
             self.answer_access(&Err("the store could not reach its disk".to_owned()));
         }
         let records = flushed?;
+        self.gone_notes.clear();
         // Everything that waited is on the disk, so what rests on it may leave.
         self.answer_access(&Ok(()));
         self.send()?;
@@ -4274,6 +4334,9 @@ struct Counting {
     stated: bool,
     /// The packages of this build.
     packages: Vec<&'static str>,
+    /// The changes of this store that ceased to count since they were last
+    /// taken: a statement of the owner of their root took them out of force.
+    refused_own: Vec<counts::OwnOut>,
     /// What the peers of the settings let this store write under the roots
     /// that they offer. It writes no more than that there.
     told: BTreeMap<Root, Vec<myko_entry::Scope>>,
@@ -4359,6 +4422,8 @@ impl Counting {
             self.uncounted.pop_front();
         }
         changed |= turned.iter().any(|(entry, _)| !taken.contains(entry));
+        let refused = self.counts.write().take_own_out();
+        self.refused_own.extend(refused);
         node.leave_out(turned)?;
         if self.stated {
             self.regrant(node)?;
@@ -4389,6 +4454,12 @@ fn wanted_of<J: Journal, S: myko_entry::Signer>(
         return Ok(None);
     }
     Ok(Some(node.wants(root)?.cloned().collect()))
+}
+
+/// The row that an event writes, when it names one.
+fn row_of(event: &MEvent) -> Option<counts::RowKey> {
+    let id = event.item.get("id").and_then(Value::as_str)?;
+    Some((Arc::clone(&event.item_type), id.into()))
 }
 
 /// Whether the record holds a statement of a node, as a grant or a removal.
@@ -4450,7 +4521,8 @@ fn count_all<J: Journal>(
             .position_of(&chain, record.number(), &id)?;
         let position = position.ok_or_else(|| unplaced(&id))?.get();
         let root = node.root_of(&chain)?.unwrap_or_else(|| counts.private());
-        all.extend(counts.of_record(&record, (position, root, false)));
+        let is_own = ChainId::of(&key, &root) == chain;
+        all.extend(counts.of_record(&record, (position, root, is_own)));
     }
     // Each row then gets its entries in their order.
     all.sort_unstable_by_key(|said| said.at);
@@ -4458,6 +4530,8 @@ fn count_all<J: Journal>(
     for said in all {
         counts.take(said, &mut turned);
     }
+    // The health names them. Only one that comes later is logged.
+    drop(counts.take_own_out());
     drop(counts);
     Ok(turned)
 }

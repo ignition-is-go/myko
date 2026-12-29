@@ -21,8 +21,9 @@
 //!
 //! A type says `root` in `#[myko_item]` when other rows live under it. The
 //! rows of the types below follow from their relations. Whoever founds a root
-//! owns it and gives other nodes or principals access to it with the stock
-//! command, whole or by type, while everything runs. A node copies what it may
+//! owns it and gives other nodes access to it with the stock command, whole
+//! or by type, while everything runs. Access for a principal is not built
+//! yet, and the command refuses it. A node copies what it may
 //! read and shows it, and writes back what it may write. Rows of a type with
 //! no path to a root type never leave the server.
 

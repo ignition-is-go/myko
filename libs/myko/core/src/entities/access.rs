@@ -1,9 +1,26 @@
 //! Who may read and write under a root, changed while everything runs.
 //!
-//! Whoever founded a root owns it. These commands let its owner give a node or
-//! a principal access to it, whole or for one type, and take that away again.
-//! A node that is given access copies what it may read and shows it. With the
-//! right to write, what it writes under the root goes back to the owner.
+//! Whoever founded a root owns it. These commands let its owner give a node
+//! access to it, whole or for one type, and take that away again. A node that
+//! is given access copies what it may read and shows it. With the right to
+//! write, what it writes under the root goes back to the owner.
+//!
+//! A node has one grant for the whole root and one for each type. A later
+//! one for the same takes the place of the earlier one, so giving the right
+//! to read takes a right to write away.
+//!
+//! Access for a principal, which is every node of it, is not built yet. The
+//! command refuses it and gives nothing.
+//!
+//! # What a holder is answered for
+//!
+//! Before the owner takes a right to write away, its server asks the holder
+//! to write no more and copies what the holder wrote until then. Nothing that
+//! the holder answered for is lost that way. A holder that cannot be reached
+//! or does not answer in time is not waited for. What it wrote and the owner
+//! does not have does not count from then on: the holder keeps those changes
+//! in its journal, shows the rows as they count, and names each such row in
+//! its log and in the health of the network, with the reason.
 //!
 //! # Who may call them
 //!
@@ -27,14 +44,14 @@ pub struct RootAccessChanged {
     pub root_id: String,
 }
 
-/// Gives a node or a principal access to a root of this server.
+/// Gives a node access to a root of this server.
 #[myko_command(RootAccessChanged)]
 pub struct GiveRootAccess {
     /// The type of the row that is the root.
     pub root_type: String,
     pub root_id: String,
-    /// The key of a node or the id of a principal, as the health of the
-    /// network shows them.
+    /// The key of a node, as the health of the network shows it. The id of a
+    /// principal is refused until access for a principal is built.
     pub to: String,
     /// Whether it may write too. Whoever may write may read.
     pub write: bool,

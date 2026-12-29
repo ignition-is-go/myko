@@ -121,8 +121,11 @@ pub struct RootHealth {
     /// Whether the owner's node said that this node may read the root no
     /// more. Nothing of the root is shown then, and nothing more is copied.
     pub withdrawn: bool,
-    /// The rows that this node wrote under the root and that the owner's node
-    /// did not take before the access ended, as `Type id`, each once. Nobody
-    /// else has these changes.
-    pub not_taken: Vec<String>,
+    /// The rows that this node changed under the root and whose change does
+    /// not count, each once as `Type id: why`. This node answered for each
+    /// change when it wrote it. The owner took the right to write away
+    /// before a node of the owner had the change, so nobody else has it. The
+    /// change stays in the journal of this node, and the row is shown as it
+    /// counts.
+    pub not_counted: Vec<String>,
 }

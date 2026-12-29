@@ -43,7 +43,7 @@ use std::{
 
 use myko::stored::{self, Again, Between, Form, Linked};
 use myko_entry::{ChainId, Root, Sequence, Signer, Subject, TypeName};
-use myko_journal::{Journal, Note, NoteEdit, Position};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Position};
 use myko_node::{LevelReading, Node, OWNER_NOTE, PlainType, Sources};
 use myko_peer::Held as HubJournal;
 use serde_json::{Map, Value};
@@ -148,7 +148,8 @@ pub struct Served {
 /// | --- | --- |
 /// | 1 | the notes of forms, which count from a number in one chain |
 /// | 2 | the notes of the order of the entries, and forms that count from a position in it |
-const FORMAT: u32 = 2;
+/// | 3 | the notes of the roots that their owners let this node read no more |
+const FORMAT: u32 = 3;
 
 /// The position of the first entry of a journal.
 const FIRST: u64 = Position::FIRST.get();
@@ -235,6 +236,41 @@ const FORM: &str = "form/";
 const LOST: &str = "lost/";
 const SEEN: &str = "seen/";
 const OPENED: &str = "opened";
+const GONE: &str = "gone/";
+
+/// The note that the owner of `root` lets this node read it no more, and
+/// that `taken` is the number of the last entry of this node there that the
+/// owner's node took. `None` removes the note.
+pub fn gone_note(root: &Root, taken: Option<u64>) -> NoteEdit {
+    let name = named(&format!("{GONE}{root}"));
+    match taken {
+        Some(taken) => NoteEdit::Keep(Note {
+            name,
+            value: taken.to_be_bytes().to_vec(),
+        }),
+        None => NoteEdit::Remove(name),
+    }
+}
+
+/// What the notes of [`gone_note`] say. One that does not read is passed
+/// over: it only says what the health names.
+///
+/// # Errors
+///
+/// Returns an error if the journal fails.
+pub fn gone<J: Journal>(journal: &Shared<J>) -> Result<BTreeMap<Root, u64>, JournalError> {
+    let mut gone = BTreeMap::new();
+    for note in journal.notes()? {
+        let name = note.name.strip_prefix(&[OWNER_NOTE]);
+        let name = name.and_then(|name| std::str::from_utf8(name).ok());
+        let root = name.and_then(|name| Root::parse(name.strip_prefix(GONE)?).ok());
+        let taken = <[u8; 8]>::try_from(note.value.as_slice()).map(u64::from_be_bytes);
+        if let (Some(root), Ok(taken)) = (root, taken) {
+            gone.insert(root, taken);
+        }
+    }
+    Ok(gone)
+}
 
 fn named(text: &str) -> Vec<u8> {
     let mut bytes = vec![OWNER_NOTE];

@@ -235,15 +235,9 @@ impl Followed {
     }
 }
 
-/// What a peer is told less than the statements say, until the statement
-/// that takes it away is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Parted {
-    /// The root is not offered.
-    Reading,
-    /// These grants are not counted among those that let the peer write.
-    Writing(BTreeSet<EntryId>),
-}
+/// The grants under a root that are not counted among those that let a peer
+/// write, until the statement that takes them away is written.
+pub type Parted = BTreeSet<EntryId>;
 
 /// Both directions of the word between this node and its peers.
 #[derive(Default)]
@@ -261,7 +255,7 @@ pub struct Offers {
     about: BTreeMap<PublicKey, BTreeSet<Root>>,
     /// Whether what peers may read can have changed since they were told.
     is_due: bool,
-    /// What a peer is told less than it may still do, see [`Parted`].
+    /// What each peer is told less than it may still write, see [`Parted`].
     parting: BTreeMap<PublicKey, BTreeMap<Root, Parted>>,
 }
 
@@ -359,17 +353,12 @@ impl Offers {
             if parted.is_some() {
                 word.heads.insert(root);
             }
-            if parted == Some(&Parted::Reading) {
-                continue;
-            }
             let parts: BTreeSet<_> = node.readable(&root, peer)?.into_iter().collect();
             if parts.iter().any(is_sent) {
                 word.offer.insert(root, parts);
                 let grants = node.write_grants_of(&root, &holder)?.into_iter();
                 let mut scopes: Vec<_> = grants
-                    .filter(
-                        |(id, _)| !matches!(parted, Some(Parted::Writing(ids)) if ids.contains(id)),
-                    )
+                    .filter(|(id, _)| !parted.is_some_and(|parted| parted.contains(id)))
                     .map(|(_, scope)| scope)
                     .filter(is_told)
                     .collect();
@@ -384,15 +373,14 @@ impl Offers {
         Ok(word)
     }
 
-    /// Asks a peer to take a word that leaves out what `parted` names of
-    /// `root`, before the statement that takes it away is written. Gives the
-    /// number of the ask, whose answer names the last entry that the peer
-    /// wrote under the root, and `None` when the peer is not connected or
-    /// takes no ask now.
+    /// Asks a peer to take a word that lets it write under `root` only by
+    /// the grants that are not in `parted`, before the statement that takes
+    /// those away is written. Gives the number of the ask, whose answer names
+    /// the last entry that the peer wrote under the root, and `None` when the
+    /// peer is not connected or takes no ask now.
     ///
-    /// A hub cuts a peer that may read nothing, so for the last grant this is
-    /// what tells the peer at once. One that is not reached hears it when it
-    /// connects again.
+    /// The peer reads the root on until the statement is written, so this
+    /// node can copy what the peer wrote until it heard.
     ///
     /// # Errors
     ///
