@@ -1,0 +1,13 @@
+¦ditem©dbodyyA type with `#[ensure_for]` on two or more fields gets one row for each combination of all rows of the dependency types. Nothing limits the combinations to rows that belong together.
+
+Example: a workspace owns boards and sessions, and `BoardValue` says `ensure_for(Board)` and `ensure_for(Session)`. With two workspaces, each board of the first also gets a `BoardValue` for the session of the second. No one reads that row.
+
+Where, on main: `libs/myko/core/src/server/relationship_manager.rs`, `get_dependency_combinations` and `cartesian_product`. The id lists come from `get_all_ids` and `get_all_items`, with no filter.
+
+Effect (read from code, not measured):
+- The number of rows is boards of all workspaces times sessions of all workspaces, so it grows with the square of the number of workspaces.
+- A row can belong to parents in two workspaces, so it has no single place below one of them.
+
+Wanted: a way for a type to say that its dependency rows must share an ancestor, found from the `belongs_to` relations that exist. A pair with no common ancestor is not made. To decide: what happens to such rows that exist already, and to a row whose parent moves to another ancestor.
+
+Test: two workspaces, each with one board and one session. Two rows are expected, four are made today.gcreatedx2026-12-29T03:27:52.770918ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 8f802403915d43fb88c15abb2dd94fb5flabels€hprioritybP2iprojectIdx de9416570df4447d8687b0103b13ae27etitlexMensure_for: make rows only for dependency rows that belong to the same parentjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-29T03:27:52.772054Zbtxx$30694d03-9ac0-488d-a0a9-c276b496ed42hsourceIdgmalcolm
