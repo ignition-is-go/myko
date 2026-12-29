@@ -591,7 +591,11 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 /// reaching it through `#[belongs_to]` inherit them.
 /// `#[securable_via(Parent)]` on a field says that the field holds the id of a
 /// `Parent` row, which is a parent of this row as for `#[belongs_to]`, and
-/// that nothing is removed with it. The field can be an `Option`.
+/// that nothing is removed with it. The permission check treats the two
+/// alike: grants on the parent row reach this row, and the scopes of the
+/// parent type reach this type. The field can be an `Option`. A row whose
+/// field is empty has no parent, so only what a role allows for every row of
+/// the type reaches it.
 /// `#[securable_via(Join, child_field -> parent_field)]` on the type adds the
 /// row named by each `Join` row's `parent_field` (a `belongs_to`) as a parent
 /// of the row its `child_field` names. `#[myko_item(row_rule = f)]` with

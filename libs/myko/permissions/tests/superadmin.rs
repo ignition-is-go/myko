@@ -11,7 +11,8 @@ use std::{
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use myko::{
     command::{CommandContext, CommandError, CommandHandler},
-    item::Eventable,
+    item::{AnyItem, Eventable},
+    relationship::row_allows,
     request::RequestContext,
     server::MykoServerContext,
     wire::{MykoMessage, query::WrappedQuery},
@@ -64,6 +65,35 @@ pub mod scene {
         pub name: String,
     }
 }
+pub mod clip {
+    #[allow(clippy::wildcard_imports)]
+    use myko::prelude::*;
+
+    use super::project::{SaProject, SaProjectId};
+
+    /// Names its project by a plain field, where `SaScene` has a
+    /// `belongs_to`.
+    #[myko::myko_item]
+    pub struct SaClip {
+        #[securable_via(SaProject)]
+        pub project_id: SaProjectId,
+        pub name: String,
+    }
+}
+pub mod loose {
+    #[allow(clippy::wildcard_imports)]
+    use myko::prelude::*;
+
+    use super::project::{SaProject, SaProjectId};
+
+    /// As `SaClip`, and the field can be empty.
+    #[myko::myko_item]
+    pub struct SaLoose {
+        #[securable_via(SaProject)]
+        pub project_id: Option<SaProjectId>,
+        pub name: String,
+    }
+}
 pub mod source {
     #[allow(clippy::wildcard_imports)]
     use myko::prelude::*;
@@ -93,6 +123,8 @@ pub mod join {
         pub source_id: SaSourceId,
     }
 }
+use clip::SaClip;
+use loose::SaLoose;
 use project::SaProject;
 use scene::SaScene;
 use source::SaSource;
@@ -921,6 +953,141 @@ fn a_grant_on_a_project_covers_the_rows_beneath_it() -> TestResult {
     assert!(bob.allows(scene_read, &under("p")));
     assert!(!bob.allows(scene_read, &under("q")));
     assert!(!bob.allows(scene_write, &under("p")));
+    Ok(())
+}
+
+/// What the permission check answers one caller about a row below a
+/// project: the operation check for reading, writing and removing its type,
+/// then the row check for reading, writing and removing `stored`, and for
+/// writing `new`, a row that is not there yet.
+fn answers(
+    fixture: &Fixture,
+    caller: &AuthenticatedIdentity,
+    stored: &dyn AnyItem,
+    new: &dyn AnyItem,
+) -> [bool; 7] {
+    let (read, write, delete) = (
+        EntityAction::Read,
+        EntityAction::Write,
+        EntityAction::Delete,
+    );
+    let access = fixture.permissions.access(caller);
+    let operation = |action| may(fixture, caller, scope(stored.entity_type(), action));
+    let row = |action, row: &dyn AnyItem| {
+        let registry = &fixture.context.registry;
+        registry.whole(|whole| row_allows(&access, action, row, whole))
+    };
+    [
+        operation(read),
+        operation(write),
+        operation(delete),
+        row(read, stored),
+        row(write, stored),
+        row(delete, stored),
+        row(write, new),
+    ]
+}
+
+/// A field with `#[securable_via(Parent)]` means for the permission check
+/// what a `belongs_to` in its place means. `SaScene` has the `belongs_to`,
+/// `SaClip` and `SaLoose` have the field, and each caller gets the same
+/// answers for all three below project `p`.
+#[test]
+fn a_field_that_names_a_parent_carries_the_rights_of_the_parent() -> TestResult {
+    let fixture = fixture(None)?;
+    let admin = person("admin");
+    let project = |action| project_scope(action);
+    let loose_read = scope(SaLoose::ENTITY_NAME_STATIC, EntityAction::Read);
+    apply(
+        &fixture,
+        &admin,
+        vec![
+            user("reader"),
+            user("writer"),
+            user("nobody"),
+            user("by-role"),
+            role("loose-readers", &[loose_read]),
+            assign("loose-readers", "by-role"),
+        ],
+    )?;
+    let to = |name: &str| PermissionGrantSubject::Principal(name.into());
+    apply_grants(
+        &fixture,
+        &admin,
+        vec![
+            project_grant("p", to("reader"), &[project(EntityAction::Read)]),
+            project_grant("p", to("writer"), &[project(EntityAction::Write)]),
+        ],
+    )?;
+    let scene = |id: &str| SaScene {
+        id: id.into(),
+        project_id: "p".into(),
+        name: id.into(),
+    };
+    let clip = |id: &str| SaClip {
+        id: id.into(),
+        project_id: "p".into(),
+        name: id.into(),
+    };
+    let loose = |id: &str, project: Option<&str>| SaLoose {
+        id: id.into(),
+        project_id: project.map(Into::into),
+        name: id.into(),
+    };
+    let named = SaProject {
+        id: "p".into(),
+        name: "p".into(),
+    };
+    fixture.context.set(&named)?;
+    fixture.context.set(&scene("stored"))?;
+    fixture.context.set(&clip("stored"))?;
+    fixture.context.set(&loose("stored", Some("p")))?;
+    fixture.context.set(&loose("empty", None))?;
+    fixture.context.settle();
+
+    // Operation read, write, remove. Row read, write, remove. Create.
+    let reads = [true, false, false, true, false, false, false];
+    // A grant to write lets its holder change the row and write a new one.
+    // It does not let them read the row.
+    let writes = [true, true, false, false, true, false, true];
+    // The operation check lets every caller try to read a type below a
+    // securable one, and the row check answers.
+    let nothing = [true, false, false, false, false, false, false];
+    for (name, wanted) in [("reader", reads), ("writer", writes), ("nobody", nothing)] {
+        let caller = person(name);
+        let below_belongs_to = answers(&fixture, &caller, &scene("stored"), &scene("new"));
+        let below_field = answers(&fixture, &caller, &clip("stored"), &clip("new"));
+        let below_optional = answers(
+            &fixture,
+            &caller,
+            &loose("stored", Some("p")),
+            &loose("new", Some("p")),
+        );
+        assert_eq!(below_field, below_belongs_to, "{name}, a field");
+        assert_eq!(
+            below_optional, below_belongs_to,
+            "{name}, a field that can be empty"
+        );
+        assert_eq!(below_belongs_to, wanted, "{name}");
+        // A row whose field is empty has no parent, so no grant on a project
+        // reaches it, to read it, to change it or to write a new one.
+        let empty = answers(
+            &fixture,
+            &caller,
+            &loose("empty", None),
+            &loose("new", None),
+        );
+        assert_eq!(empty.get(3..), Some(&[false; 4][..]), "{name}, no parent");
+    }
+    // What a role allows for every row of the type does reach it.
+    let by_role = person("by-role");
+    let empty = answers(
+        &fixture,
+        &by_role,
+        &loose("empty", None),
+        &loose("new", None),
+    );
+    assert_eq!(empty, [true, false, false, true, false, false, false]);
     Ok(())
 }
 

@@ -43,7 +43,8 @@ fn field_extractor(join: &Path, field: &Ident) -> TokenStream {
 
 /// Removes every `#[securable_via(Parent)]` from the fields of `input` and
 /// returns their registrations: the row that the field names is a parent in
-/// the securable tree, and nothing is removed with it.
+/// the securable tree, the scopes of its type reach this type, and nothing
+/// is removed with it.
 fn take_links(input: &mut ItemStruct, krate: &Path) -> syn::Result<TokenStream> {
     let name = input.ident.clone();
     let entity_type = name.to_string();
@@ -79,6 +80,15 @@ fn take_links(input: &mut ItemStruct, krate: &Path) -> syn::Result<TokenStream> 
                         extract_fk: |item: &dyn std::any::Any| -> Option<std::sync::Arc<str>> {
                             item.downcast_ref::<#name>()#id
                         },
+                    }
+                }
+                // The scopes of the parent type reach this type, as for a
+                // field with `#[belongs_to]`.
+                #[cfg(not(target_arch = "wasm32"))]
+                #krate::submit! {
+                    #krate::auth::ScopeInheritanceRegistration {
+                        parent_entity: <#parent as #krate::item::Eventable>::ENTITY_NAME_STATIC,
+                        child_entity: #entity_type,
                     }
                 }
             });
@@ -153,4 +163,44 @@ pub fn item_registrations(
         }
     });
     quote!(#securable #rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submitted(output: TokenStream) -> Vec<String> {
+        let parsed = syn::parse2::<syn::File>(output);
+        assert!(parsed.is_ok());
+        let items = parsed.map(|file| file.items).unwrap_or_default();
+        let registrations = items.into_iter().filter_map(|item| {
+            let syn::Item::Macro(item) = item else {
+                return None;
+            };
+            let entry = syn::parse2::<syn::ExprStruct>(item.mac.tokens).ok()?;
+            let name = entry.path.segments.last()?;
+            Some(name.ident.to_string())
+        });
+        registrations.collect()
+    }
+
+    #[test]
+    fn a_field_that_names_a_parent_registers_what_the_permission_check_reads() {
+        let mut item: ItemStruct = syn::parse_quote! {
+            struct Clip {
+                #[securable_via(Project)]
+                project_id: Option<ProjectId>,
+                name: String,
+            }
+        };
+        let output = take_securable_via(&mut item, &syn::parse_quote!(myko));
+        assert!(output.is_ok());
+        let names = output.map(submitted).unwrap_or_default();
+        // The edge of the tree and the scopes of the parent type, as a
+        // `belongs_to` gives both.
+        assert_eq!(
+            names,
+            ["SecurableLinkRegistration", "ScopeInheritanceRegistration"]
+        );
+    }
 }
