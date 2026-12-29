@@ -16,11 +16,26 @@
 //!
 //! Before the owner takes a right to write away, its server asks the holder
 //! to write no more and copies what the holder wrote until then. Nothing that
-//! the holder answered for is lost that way. A holder that cannot be reached
-//! or does not answer in time is not waited for. What it wrote and the owner
-//! does not have does not count from then on: the holder keeps those changes
-//! in its journal, shows the rows as they count, and names each such row in
-//! its log and in the health of the network, with the reason.
+//! the holder answered for is lost that way. A holder that is connected is
+//! waited for until it has answered, however slow it is, and the command
+//! that takes the right away is answered only then.
+//!
+//! A holder that is away is waited for as long as
+//! `MYKO_NETWORK_PART_WAIT_MS` says, 2 seconds when it is not set, and 0 for
+//! no limit. A holder that hangs is away once its connection is lost, which
+//! the idle time of the network decides, `MYKO_NETWORK_IDLE_MS`. What such a
+//! holder wrote and the owner does not have does not count from then on: the
+//! holder keeps those changes in its journal, shows the rows as they count,
+//! and names each such row in its log and in the health of the network, with
+//! the reason.
+//!
+//! When access is given, the holder writes only once it holds the grant
+//! itself. Until then its server refuses the write, so no write rests on a
+//! grant that the owner took away before.
+//!
+//! A change that waits for the holder gives way to a later change for the
+//! same holder and the same part of the root. The later one counts. The
+//! command of the earlier one fails and says so.
 //!
 //! # Who may call them
 //!
@@ -31,8 +46,16 @@
 //!
 //! The commands ask that themselves, for whoever called first. So a command
 //! of an application that runs one of them is answered by the right of its
-//! caller, like every other change of a permission. A command that the
-//! server itself runs has no caller and is not asked.
+//! caller, like every other change of a permission.
+//!
+//! A request with no caller is refused, as it is for every other change of a
+//! permission. That is a saga, a command that the server itself runs, and
+//! every request to a server that has permissions and no sign-in: such a
+//! server gives a request from outside no caller either, so nothing tells
+//! the two apart. Code of the server that is to change access without a
+//! caller does not run these commands. It asks the network of the server
+//! itself, with `change_access` on what `network()` of the server's context
+//! gives, and answers for who may reach that code.
 //!
 //! A server whose permissions are not attached refuses both.
 

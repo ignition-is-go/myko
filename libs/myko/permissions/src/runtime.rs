@@ -647,16 +647,16 @@ impl Permissions {
     }
 
     /// Whether whoever called may give or take access to a root. A request
-    /// of the server itself has no caller and is not asked.
+    /// with no caller is refused: a server without sign-in gives every
+    /// request from outside none either, so nothing tells such a request from
+    /// one of the server itself.
     pub(crate) fn authorize_root_access(
         &self,
         request: &RequestContext,
         operation: &str,
         arguments: &Value,
     ) -> PermissionResult<()> {
-        let Some(session) = request.auth.as_ref() else {
-            return Ok(());
-        };
+        let session = request.auth.as_ref().ok_or(PermissionError::Unauthorized)?;
         let identity = session.identity().ok_or(PermissionError::Unauthorized)?;
         session.check().map_err(|_| PermissionError::Unauthorized)?;
         let input = AuthorizationRequest::Execute {
