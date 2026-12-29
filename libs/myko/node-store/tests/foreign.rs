@@ -507,8 +507,9 @@ fn a_write_does_not_rely_on_what_does_not_count() {
 
 // ---- places ----
 
+/// A removed row keeps its root, and what is written below it goes there.
 #[test]
-fn a_write_below_a_removed_parent_is_refused() {
+fn a_write_below_a_removed_parent_goes_under_the_root_that_it_had() {
     let mut site = Site::new("fo-removed");
     let set = MEventType::SET;
     site.persist(&plan("p", "one"), set).unwrap();
@@ -516,18 +517,17 @@ fn a_write_below_a_removed_parent_is_refused() {
     site.persist(&step("s", "p", "one"), MEventType::DEL)
         .unwrap();
     site.persist(&plan("p", "one"), MEventType::DEL).unwrap();
-    let below = |site: &Site| {
-        let told = site.persist(&step("late", "p", "n"), set).unwrap_err();
-        assert!(told.contains("removed"), "{told}");
-        // One that was there once is written again with its parent, not alone.
-        site.persist(&step("s", "p", "n"), set).unwrap_err();
-        site.persist(&part("late", "s", "n"), set).unwrap_err();
-    };
-    below(&site);
     site.flush();
-    site.restart();
-    below(&site);
     let root = site.root_of("Plan", "p");
+    site.persist(&step("late", "p", "n"), set).unwrap();
+    site.persist(&step("s", "p", "n"), set).unwrap();
+    site.persist(&part("late", "s", "n"), set).unwrap();
+    site.flush();
+    for (ty, id) in [("Step", "late"), ("Step", "s"), ("Part", "late")] {
+        assert_eq!(site.roots_of(ty, id), [root].into(), "{ty} {id}");
+    }
+    assert!(site.store().status().not_copied.is_empty());
+    site.restart();
     // It comes back under the root that it had, and so does what is below.
     site.run("ann", "back", |run| {
         run.emit_set(&plan("p", "back")).unwrap();
@@ -539,14 +539,17 @@ fn a_write_below_a_removed_parent_is_refused() {
 
 #[test]
 fn an_operation_whose_every_write_has_no_place_says_so() {
-    let site = Site::new("fo-refused");
+    let mut site = Site::new("fo-refused");
+    let (mut other, root) = plan_of_another(&mut site, build(), here("Plan"));
+    other.row(root, "Plan", "q", "theirs", &[]);
+    accepted(&site.receive(other.entries()));
     let ctx = site.ctx();
     let run = common::user::command(&ctx, "ann", "t");
-    let (said, unstored) = ctx.operate(|| run.emit_set(&step("s", "nobody", "x")));
+    let (said, unstored) = ctx.operate(|| run.emit_set(&step("s", "q", "x")));
     let said = said.unwrap_err().message;
     let end = format!("{:?}", unstored.wait().unwrap_err());
-    assert!(said.contains("nobody"), "{said}");
-    assert!(end.contains("nobody"), "{end}");
+    assert!(said.contains("another principal owns"), "{said}");
+    assert!(end.contains("another principal owns"), "{end}");
 }
 
 #[test]
@@ -749,4 +752,86 @@ fn a_command_over_two_roots_began_at_its_first_statement() {
             .collect();
         assert_eq!(listed, [("t-first", 2), ("t-second", 1)], "{when}");
     });
+}
+
+/// A peer sends rows of a type and an id that this node has under another
+/// root. The rows of this node stay as they are: under the root of its plan,
+/// under the private root, and a row of a type that stays with the server.
+#[test]
+fn a_row_of_this_node_stays_when_a_peer_sends_one_with_its_type_and_id() {
+    let (mut site, _, own) = shared_with_a_peer("fo-same-id");
+    let private = Root::Principal(site.owner());
+    let (mut other, root) = plan_of_another(&mut site, build(), here("Plan"));
+    // The plan `x` is not there yet, so the second step stays with the server.
+    site.run("ann", "t-steps", |run| {
+        run.emit_set(&step("s", "p", "mine")).unwrap();
+        run.emit_set(&step("early", "x", "mine")).unwrap();
+    });
+    assert_eq!(site.root_of("Step", "s"), own);
+    assert_eq!(site.root_of("Step", "early"), private);
+    other.row(root, "Plan", "x", "theirs", &[]);
+    other.row(root, "Step", "s", "theirs", &[("planId", "\"x\"")]);
+    other.row(root, "Step", "early", "theirs", &[("planId", "\"x\"")]);
+    other.row(root, "Draft", "d", "theirs", &[]);
+    accepted(&site.receive(other.entries()));
+    over_starts(&mut site, |site, when| {
+        for (ty, id) in [("Step", "s"), ("Step", "early"), ("Draft", "d")] {
+            assert_eq!(site.name(ty, id).as_deref(), Some("mine"), "{ty} {id} {when}");
+            assert_eq!(site.history(ty, id), ["mine"], "{ty} {id} {when}");
+        }
+    });
+    assert_eq!(site.name("Plan", "x").as_deref(), Some("theirs"));
+    // The plan of the step is under a root now, and the step is not. The
+    // store counts it.
+    let stays: Vec<_> = site.store().status().not_copied.into_iter().collect();
+    assert_eq!(stays, [("Step".to_owned(), 1)]);
+    // What this node writes goes where its row is.
+    site.run("ann", "t-again", |run| {
+        run.emit_set(&step("early", "x", "again")).unwrap();
+        run.emit_set(&step("s", "p", "again")).unwrap();
+    });
+    assert_eq!(site.root_of("Step", "early"), private);
+    assert_eq!(site.root_of("Step", "s"), own);
+    assert_eq!(site.name("Step", "early").as_deref(), Some("again"));
+}
+
+/// A row keeps the root of its first write. While only this server holds
+/// the root, a write that names another parent is taken. Once a node of
+/// another principal holds the root, it is refused, and says why.
+#[test]
+fn a_parent_changes_only_while_nobody_else_holds_the_root() {
+    let mut site = Site::new("fo-moves");
+    site.run("ann", "t-plans", |run| {
+        run.emit_set(&plan("p", "one")).unwrap();
+        run.emit_set(&plan("q", "two")).unwrap();
+        run.emit_set(&step("s", "p", "n")).unwrap();
+        run.emit_set(&step("t", "p", "n")).unwrap();
+    });
+    let (p, q) = (site.root_of("Plan", "p"), site.root_of("Plan", "q"));
+    assert_eq!(site.persist(&step("s", "q", "moved"), MEventType::SET), Ok(()));
+    assert_eq!(site.persist(&step("s", "p", "back"), MEventType::SET), Ok(()));
+    site.flush();
+    assert_eq!(site.root_of("Step", "s"), p);
+
+    let mut peer = Peer::new(9);
+    peer.is_let_in(&mut site, &[p]);
+    let refused = |site: &Site| {
+        for moved in [step("s", "q", "moved"), step("s", "nobody", "moved")] {
+            let told = site.persist(&moved, MEventType::SET).unwrap_err();
+            assert!(told.contains("keeps the root"), "{told}");
+            assert!(told.contains("Step s"), "{told}");
+        }
+        // Under its root, and under a root that nobody else holds.
+        assert_eq!(site.persist(&step("s", "p", "stays"), MEventType::SET), Ok(()));
+        assert_eq!(site.persist(&step("n", "q", "new"), MEventType::SET), Ok(()));
+        assert_eq!(site.persist(&step("n", "p", "moved"), MEventType::SET), Ok(()));
+        assert_eq!(site.persist(&step("n", "q", "back"), MEventType::SET), Ok(()));
+    };
+    refused(&site);
+    site.flush();
+    site.restart();
+    refused(&site);
+    site.flush();
+    assert_eq!(site.root_of("Step", "s"), p);
+    assert_eq!(site.root_of("Step", "n"), q);
 }

@@ -110,15 +110,19 @@
 //!
 //! # Roots
 //!
-//! A row of a type that says nothing of its kind, or that it is local, sits
-//! under the private root of the node, which the first start founds. A row of
-//! a type that says it is shared (see `myko::item::kind`) sits under the root
-//! that it belongs to: a row of a root type under a root of its own, which
-//! the store founds with the row, and a row below it under the same one.
+//! A row sits under the private root of the node, which the first start
+//! founds, unless its type is securable or a field of the type leads to a
+//! securable type (see `myko::item::kind`). Then it sits under the root of
+//! the topmost securable row above it: a row of a root type under a root of
+//! its own, which the store founds with the row, and a row below it under
+//! the root of the row that it names.
 //!
-//! A row keeps its root for good. A write below a parent that the store does
-//! not have is refused with a reason before it has a place, and so is one
-//! that would move a row to a parent under another root.
+//! A row keeps the root of its first write. No write is refused for where
+//! its row would go: a new row that names no parent under a root, or parents
+//! under different roots, is under the private root. A write that names
+//! another parent later is refused only when a node of another principal
+//! holds the root of the row, or when that parent is under a root of another
+//! principal. The README has the list.
 //!
 //! A journal from before this has every row under the private root. They
 //! stay there with every row that is written below them. The store logs each

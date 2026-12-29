@@ -131,6 +131,8 @@ pub struct Places {
     order: VecDeque<(u64, RowKey)>,
     /// The roots that were new and are founded.
     founded: HashMap<u64, ThingId>,
+    /// The type of the row that each root which is still new is for.
+    news: HashMap<u64, Arc<str>>,
     next: u64,
     /// The rows under the private root whose parents are under one root now,
     /// by their type, as the writes and the start found them.
@@ -145,6 +147,8 @@ pub struct Placement {
     /// Each row of the batch under the private root, and whether its parents
     /// are under one root now.
     behind: Vec<(RowKey, bool)>,
+    /// Each root that the batch needs founded, with the type of its row.
+    news: Vec<(u64, Arc<str>)>,
     next: u64,
 }
 
@@ -157,6 +161,7 @@ struct Looks<'a> {
     of_row: HashMap<RowKey, Vec<usize>>,
     rows: HashMap<RowKey, Waits>,
     behind: Vec<(RowKey, bool)>,
+    news: Vec<(u64, Arc<str>)>,
     next: u64,
 }
 
@@ -164,6 +169,13 @@ impl Places {
     /// Notes that a root that was new has its entry.
     pub fn founded(&mut self, new: u64, thing: ThingId) {
         self.founded.insert(new, thing);
+        self.news.remove(&new);
+    }
+
+    /// The type of the row that a root which is still new is for. A row
+    /// below it can be written first.
+    pub fn new_type(&self, new: u64) -> Option<Arc<str>> {
+        self.news.get(&new).cloned()
     }
 
     fn known(&self, under: Under) -> Under {
@@ -265,6 +277,7 @@ impl Places {
             of_row: HashMap::new(),
             rows: HashMap::new(),
             behind: Vec::new(),
+            news: Vec::new(),
             next: self.next,
         };
         for (at, event) in events.iter().enumerate() {
@@ -277,6 +290,7 @@ impl Places {
             under,
             rows: looks.rows,
             behind: looks.behind,
+            news: looks.news,
             next: looks.next,
         })
     }
@@ -284,9 +298,14 @@ impl Places {
     /// Notes what [`Self::look`] found, for a batch that is queued at `place`.
     pub fn take(&mut self, placement: Placement, place: u64) {
         let Placement {
-            rows, behind, next, ..
+            rows,
+            behind,
+            news,
+            next,
+            ..
         } = placement;
         self.next = next;
+        self.news.extend(news);
         for (row, mut waits) in rows {
             waits.last = place;
             self.order.push_back((place, row.clone()));
@@ -355,24 +374,36 @@ impl Looks<'_> {
 
     /// Where the parents are that the row of `event` names. With `patient`,
     /// a parent that the batch writes and that has no root yet is waited for.
-    fn led(&self, ty: &str, event: &MEvent, patient: bool) -> Result<Led, String> {
+    ///
+    /// Says also whether one of them is under a root that another principal
+    /// owns.
+    fn led(&self, ty: &str, event: &MEvent, patient: bool) -> Result<(Led, bool), String> {
         let mut awaited = None;
+        let mut is_foreign = false;
         let led = led(ty, &event.item, |parent| {
             let home = self.home(parent);
             if home.is_none() && patient && self.comes(parent) {
                 awaited = Some(parent.clone());
             }
+            is_foreign |= matches!(home, Some(Under::Thing(thing)) if !self.counts.is_ours(&thing));
             home
         });
         match awaited {
             Some((parent, id)) => Err(format!("waits for {parent} {id} of the same batch")),
-            None => Ok(led),
+            None => Ok((led, is_foreign)),
         }
     }
 
     /// Refuses a write after which a node of another principal would go on
-    /// reading a row that its parents no longer put under the root.
-    fn or_read_on(&self, (ty, id): &RowKey, held: Under, led: Led) -> Result<(), String> {
+    /// reading a row that its parents no longer put under the root, and one
+    /// that puts a row of this store's owner below a row of another one.
+    /// `is_foreign` says that a parent is under a root of another principal.
+    fn or_read_on(
+        &self,
+        (ty, id): &RowKey,
+        held: Under,
+        (led, is_foreign): (Led, bool),
+    ) -> Result<(), String> {
         let Under::Thing(thing) = held else {
             return Ok(());
         };
@@ -381,6 +412,15 @@ impl Looks<'_> {
             return Ok(());
         }
         let is_ours = self.counts.is_ours(&thing);
+        if is_ours && is_foreign {
+            // No node counts a change that names a parent under a root of
+            // another owner than the owner of its own root.
+            return Err(format!(
+                "{ty} {id} is under the root of a securable row of this server, and it names a \
+                 row under a root that another principal owns. A row keeps the root of its \
+                 first write, so it cannot go below that row. Remove the row and write a new one"
+            ));
+        }
         if is_ours && !self.counts.is_lent(&thing) {
             return Ok(());
         }
@@ -392,10 +432,9 @@ impl Looks<'_> {
             Led::To(_) | Led::Apart => "names a row under another root now",
         };
         Err(format!(
-            "{ty} {id} was first written under the root of a row that a server of another \
-             principal has access to, and it {now}. A row keeps the root of its first write, so \
-             that server would go on reading this row. Remove the row and write a new one, or \
-             take the access to that root away first"
+            "{ty} {id} was first written under the root of a securable row that servers of more \
+             than one principal hold, and it {now}. A row keeps the root of its first write, so \
+             those servers would go on reading it there. Remove the row and write a new one"
         ))
     }
 
@@ -462,10 +501,10 @@ impl Looks<'_> {
             self.note(row, held, event, false);
             return Ok(held);
         }
-        let led = self.led(ty, event, patient)?;
+        let (led, is_foreign) = self.led(ty, event, patient)?;
         if let Some(held) = held {
             // A row keeps the root of its first write.
-            self.or_read_on(&row, held, led)?;
+            self.or_read_on(&row, held, (led, is_foreign))?;
             let is_behind = led.stays_behind(ty);
             self.note(row, held, event, is_behind);
             return Ok(held);
@@ -474,6 +513,7 @@ impl Looks<'_> {
             (Led::To(under), _) => under,
             (Led::Nowhere | Led::Missing | Led::Apart, SharedAt::Root) => {
                 let new = Under::New(self.next);
+                self.news.push((self.next, Arc::clone(ty)));
                 self.next = self.next.saturating_add(1);
                 new
             }

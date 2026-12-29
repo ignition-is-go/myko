@@ -149,20 +149,30 @@ fn a_row_below_an_optional_field_is_shared_only_with_a_parent() {
         Some(file("f0", None, "of nobody"))
     );
 
-    // A file does not change its root in silence: a first project, another
-    // project and no project any more are each refused, and say why.
+    // A file under a root that both hold does not change its root in
+    // silence: another project and no project any more are each refused at
+    // the holder and at the owner, and say why.
     for moved in [
-        file("f0", Some("p1"), "of nobody"),
         file("f1", Some("p2"), "renamed by the owner"),
         file("f1", None, "renamed by the owner"),
     ] {
-        let why = refusal(&mut second, "ConnectFile", &moved);
-        assert!(why.contains("keeps its root"), "{moved}: {why}");
+        for server in [&mut first, &mut second] {
+            let why = refusal(server, "ConnectFile", &moved);
+            assert!(why.contains("keeps the root"), "{moved}: {why}");
+        }
     }
-    assert_eq!(
-        second.row("ConnectFile", "f0"),
-        Some(file("f0", None, "of nobody"))
-    );
+    // A file that stays with its server and names a project later is not
+    // refused. It stays where it is, and the health of its server says so.
+    assert_eq!(second.health()["notCopied"], json!([]));
+    second.set("ConnectFile", &file("f0", Some("p1"), "of nobody"));
+    let stays = second.health()["notCopied"].clone();
+    assert_eq!(stays[0]["itemType"], "ConnectFile", "{stays}");
+    assert_eq!(stays[0]["rows"], 1, "{stays}");
+    let reason = stays[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("keeps the root"), "{stays}");
+    second.set("ConnectFile", &file("f0", None, "of nobody"));
+    assert_eq!(second.health()["notCopied"], json!([]));
+    assert_eq!(first.row("ConnectFile", "f0"), None);
     assert_eq!(
         second.row("ConnectFile", "f1"),
         Some(file("f1", Some("p1"), "renamed by the owner"))

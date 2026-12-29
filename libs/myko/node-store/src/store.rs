@@ -18,7 +18,7 @@ use myko::{
     entities::undo::{UndoListChange, UndoPreviewInput},
     identity::UserId,
     item::{
-        SharedAt, TypeKind, item_origin, item_origin_conflicts, registered_entity_types, type_kind,
+        TypeKind, item_origin, item_origin_conflicts, registered_entity_types, type_kind,
     },
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
@@ -3002,14 +3002,15 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let mut own = Vec::new();
         let mut things = HashMap::new();
         for root in &roots {
-            let is_ours = hub.node().owner_of(root)? == Some(owner);
+            let owned_by = hub.node().owner_of(root)?;
+            let is_ours = owned_by == Some(owner);
             if is_ours {
                 own.push(*root);
             }
             if let Root::Thing(thing) = root {
                 let ty = hub.node().thing_type(root)?;
                 things.insert(*thing, ty.is_some());
-                counts.write().thing(*thing, ty, is_ours);
+                counts.write().thing(*thing, ty, owned_by);
                 if is_ours {
                     let is_lent = hub.node().is_held_outside(root)?;
                     counts.write().lend(*thing, is_lent);
@@ -3219,11 +3220,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Founds the thing that the rows placed under `new` sit under. `ty` is
     /// the type of the first row written there.
     fn found(&mut self, new: u64, ty: &TypeName) -> Result<ThingId, Fault> {
-        if type_kind(&ty.name) != TypeKind::Shared(SharedAt::Root) {
-            let why = format!("{ty} is no root type, and a write placed it under a new root");
-            return Err(why.into());
-        }
-        let of_root = self.name(&ty.name)?;
+        // A row below the one that the root is for can be written first.
+        let of_root = locked(&self.places).new_type(new);
+        let of_root = of_root.ok_or_else(|| {
+            format!("a write placed {ty} under a new root, and no row of a root type is with it")
+        })?;
+        let of_root = self.name(&of_root)?;
         let owner = self.owner;
         let waiting = self.opener.journal.waiting();
         let written = self.net.node_mut().found_thing(owner, of_root);
@@ -4380,8 +4382,8 @@ impl Counting {
         }
         let ty = node.thing_type(&root)?;
         self.things.insert(thing, ty.is_some());
-        let is_ours = node.owner_of(&root)? == Some(self.owner);
-        self.counts.write().thing(thing, ty, is_ours);
+        let owner = node.owner_of(&root)?;
+        self.counts.write().thing(thing, ty, owner);
         Ok(())
     }
 

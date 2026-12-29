@@ -13,7 +13,7 @@
 //! | The type is shared. | [`Reason::NotShared`] |
 //! | It gives the row the id that it is written under. | [`Reason::OtherId`] |
 //! | The thing is of a root type that the type is under. | [`Reason::OtherThing`] |
-//! | A node of the root's owner wrote it, or a parent that it names is under the same root and none under another. | [`Reason::Parent`] |
+//! | It passes the parent line, see below. | [`Reason::Parent`] |
 //! | Its root is the home of the row. | [`Reason::Elsewhere`] |
 //!
 //! Under the private root everything that this node wrote counts, and nothing
@@ -23,10 +23,17 @@
 //!
 //! The owner of a root says where its rows are: a row keeps the root of its
 //! first write there, whatever it names later (see [`crate::places`]). So an
-//! entry of a node on the owner's list passes the line as it is. An entry
-//! that rests on a grant is held to it: a holder puts no row under a root
-//! that the row's parents are not under. A parent under the private root, or
-//! one that the node does not have, decides nothing.
+//! entry of a node on the owner's list passes the line with any parent, or
+//! with none, as long as no parent that it names is under a root of another
+//! owner, the private root of this node included. Nobody puts a row below a
+//! row of somebody else.
+//!
+//! An entry that rests on a grant is held to more: a holder puts no row
+//! under a root that the row's parents are not under. A parent that it names
+//! is under the root, and none is under another one. A parent under the
+//! private root of this node decides nothing there.
+//!
+//! A parent that the node does not have decides nothing in either case.
 //!
 //! # The home of a row
 //!
@@ -61,8 +68,8 @@ use myko::{
     relationship::Way,
 };
 use myko_entry::{
-    ActsBy, CONTROL, Content, Delivery, Edit, EntryId, Opened, Root, Scope, Subject, ThingId,
-    TypeName,
+    ActsBy, CONTROL, Content, Delivery, Edit, EntryId, Opened, PrincipalId, Root, Scope, Subject,
+    ThingId, TypeName,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::HeldChange;
@@ -105,8 +112,7 @@ pub type RowKey = (Arc<str>, Arc<str>);
 /// asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parents {
-    /// Nothing is asked: a node of the root's owner wrote the entry, or it
-    /// sets no field that leads to a parent.
+    /// It sets no field that leads to a parent.
     Unasked,
     /// The parents that it names, each by its type and its id.
     Named(Box<[RowKey]>),
@@ -134,6 +140,8 @@ pub struct Said {
     /// Whether it sets the field with the id to anything else than the id. The
     /// server would show it as the row with that id.
     pub names_another: bool,
+    /// Whether a node of the owner of the root wrote it.
+    pub by_owner: bool,
     pub parents: Parents,
 }
 
@@ -158,8 +166,8 @@ struct SharedType {
 struct Thing {
     /// The name that the type of the founding has now.
     ty: Option<Arc<str>>,
-    /// Whether the owner of this store owns it.
-    is_ours: bool,
+    /// Who owns it, when this node holds its founding.
+    owner: Option<PrincipalId>,
 }
 
 /// What statements let this store write under a root that another principal
@@ -179,6 +187,8 @@ struct Candidate {
     /// As an index into [`Counts::roots`].
     root: u32,
     parents: Parents,
+    /// Whether a node of the owner of the root wrote it.
+    by_owner: bool,
     /// Whether it can be the one that decides the home of its row. The removal
     /// of a row that the store does not have is under the private root, and
     /// says nothing of where the row is.
@@ -372,16 +382,24 @@ impl Counts {
     }
 
     /// Notes what is known of a thing. `ty` is what its founding says.
-    pub fn thing(&mut self, id: ThingId, ty: Option<&TypeName>, is_ours: bool) {
+    pub fn thing(&mut self, id: ThingId, ty: Option<&TypeName>, owner: Option<PrincipalId>) {
         let ty = ty.and_then(|ty| self.known(ty)).map(|known| known.now);
-        self.things.insert(id, Thing { ty, is_ours });
+        self.things.insert(id, Thing { ty, owner });
+    }
+
+    /// Who owns the root at this index of [`Self::roots`].
+    fn owner_at(&self, root: u32) -> Option<PrincipalId> {
+        match self.roots.get(usize::try_from(root).ok()?)? {
+            Root::Principal(owner) => Some(*owner),
+            Root::Thing(id) => self.things.get(id)?.owner,
+        }
     }
 
     /// Whether the owner of this store owns the root.
     pub fn writes_under(&self, root: &Root) -> bool {
         match root {
             Root::Principal(_) => *root == self.private,
-            Root::Thing(id) => self.things.get(id).is_some_and(|thing| thing.is_ours),
+            Root::Thing(id) => self.is_ours(id),
         }
     }
 
@@ -403,7 +421,8 @@ impl Counts {
 
     /// Whether the owner of this store owns the thing.
     pub fn is_ours(&self, thing: &ThingId) -> bool {
-        self.things.get(thing).is_some_and(|thing| thing.is_ours)
+        let owner = self.things.get(thing).and_then(|thing| thing.owner);
+        owner.is_some() && owner == self.owner_at(PRIVATE)
     }
 
     /// Notes what the statements under a thing of another principal let this
@@ -524,7 +543,10 @@ impl Counts {
         // A row with one field that leads to a parent has none without it. A
         // row with several can still name one in a field that this entry
         // does not set.
-        (shared.ways.len() == 1 && said.parents == Parents::Broken).then_some(Reason::Parent)
+        // The owner of a root says where its rows are, so a row of its node
+        // can name no parent at all.
+        let is_broken = !said.by_owner && said.parents == Parents::Broken;
+        (shared.ways.len() == 1 && is_broken).then_some(Reason::Parent)
     }
 
     /// Whether an entry of this node under the private root needs no look: it
@@ -608,6 +630,7 @@ impl Counts {
             named,
             root,
             parents: said.parents,
+            by_owner: said.by_owner,
             settles: !(said.removes && root == PRIVATE),
         };
         let passes = self.passes(&candidate);
@@ -633,8 +656,7 @@ impl Counts {
         self.turn(said.at, said.entry, written, why, turned);
     }
 
-    /// Whether the entry passes the parent line: a parent that it names is
-    /// under its root, and none is under another thing.
+    /// Whether the entry passes the parent line, see the [module](self).
     fn passes(&self, candidate: &Candidate) -> bool {
         // Under the private root the parent decides nothing.
         if candidate.root == PRIVATE {
@@ -643,15 +665,21 @@ impl Counts {
         let Parents::Named(named) = &candidate.parents else {
             return true;
         };
+        let owner = self.owner_at(candidate.root);
         let mut is_under = false;
         for parent in named {
             match self.home_at(parent) {
+                None => {}
                 Some(root) if root == candidate.root => is_under = true,
-                Some(PRIVATE) | None => {}
+                // A node that holds a root can name a row of its own.
+                Some(PRIVATE) if !candidate.by_owner => {}
+                // Nobody puts a row below a row of another owner.
+                Some(root) if self.owner_at(root) != owner => return false,
+                Some(_) if candidate.by_owner => {}
                 Some(_) => return false,
             }
         }
-        is_under
+        candidate.by_owner || is_under
     }
 
     /// Finds the home of a row again, and what counts of it. A row whose home
@@ -743,7 +771,7 @@ impl Counts {
     /// One change that the node holds, as this module takes it.
     pub fn of_held(&mut self, change: &HeldChange<'_>, at: u64, is_own: bool) -> Said {
         let ty = change.ty();
-        let ways = self.asked_ways(ty, change.is_by_owner());
+        let ways = self.ways(ty);
         Said {
             entry: change.entry(),
             at,
@@ -756,6 +784,7 @@ impl Counts {
                 .sets(ID)
                 .is_some_and(|value| is_other(value, change.subject())),
             id: id_of(change.subject()),
+            by_owner: change.is_by_owner(),
             parents: parents_in(ways, |field| change.sets(field)),
         }
     }
@@ -774,7 +803,7 @@ impl Counts {
             return None;
         };
         let by_owner = matches!(change.by, ActsBy::Designation(_));
-        let ways = self.asked_ways(&change.ty, by_owner);
+        let ways = self.ways(&change.ty);
         let sets = |field: &str| match &change.edit {
             Edit::Fields(edits) => edits
                 .edits()
@@ -795,17 +824,13 @@ impl Counts {
             id: id_of(&change.subject),
             names_another,
             ty: change.ty,
+            by_owner,
             parents,
         })
     }
 
-    /// The fields of the type that the parent line reads from an entry. None
-    /// for an entry of a node of the root's owner, which passes the line as
-    /// it is.
-    fn asked_ways(&mut self, ty: &TypeName, by_owner: bool) -> &'static [Way] {
-        if by_owner {
-            return &[];
-        }
+    /// The fields of the type that the parent line reads from an entry.
+    fn ways(&mut self, ty: &TypeName) -> &'static [Way] {
         let shared = self.known(ty).and_then(|known| known.shared);
         shared.map_or(&[], |shared| shared.ways)
     }

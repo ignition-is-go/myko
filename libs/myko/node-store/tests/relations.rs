@@ -1,5 +1,6 @@
-//! Relations that remove a row, over several roots. Every row that such a
-//! relation names is under the root of the row that names it.
+//! Relations that make and remove rows, over several roots. A row is under
+//! the root that its own fields lead to, wherever the rows are that a
+//! relation ties it to.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -15,6 +16,7 @@ use std::collections::BTreeSet;
 use link::Link;
 use mark::Mark;
 use myko::{prelude::*, wire::MEventType};
+use myko_entry::Root;
 use myko_permissions as _;
 use myko_server::DurableStore as _;
 use outside::{
@@ -152,10 +154,10 @@ fn over_starts(site: &mut Site, holds: impl Fn(&Site)) {
 }
 
 #[test]
-fn a_shared_row_is_made_for_each_pair_of_one_root() {
+fn a_row_is_made_for_each_pair_and_is_under_the_root_of_its_plan() {
     let mut site = two_plans("re-pairs");
     over_starts(&mut site, |site| {
-        assert_eq!(slots(site), ["a a1", "a a2", "b b1", "b b2"]);
+        assert_eq!(slots(site), all(&["a", "b"], &["a1", "a2", "b1", "b2"]));
         assert_eq!(marks(site), all(&["a", "b"], &["a1", "a2", "b1", "b2"]));
     });
     // A step comes to the second plan.
@@ -163,16 +165,19 @@ fn a_shared_row_is_made_for_each_pair_of_one_root() {
         run.emit_set(&step("b3", "b", "n")).unwrap();
     });
     over_starts(&mut site, |site| {
-        assert_eq!(slots(site), ["a a1", "a a2", "b b1", "b b2", "b b3"]);
+        assert_eq!(slots(site).len(), 10);
         assert_eq!(marks(site).len(), 10);
     });
-    // The core and the store found the same root.
+    // The field that leads to the plan says where a slot is. Its step can be
+    // under another root.
     let rows = site.ctx().registry.get(Slot::ENTITY_NAME_STATIC).unwrap();
     for (id, row) in rows.snapshot() {
         let slot = row.as_any().downcast_ref::<Slot>().unwrap();
-        let root = site.root_of("Slot", &id);
-        assert_eq!(root, site.root_of("Plan", &slot.plan_id));
-        assert_eq!(root, site.root_of("Step", &slot.step_id));
+        assert_eq!(site.root_of("Slot", &id), site.root_of("Plan", &slot.plan_id));
+    }
+    let rows = site.ctx().registry.get(Mark::ENTITY_NAME_STATIC).unwrap();
+    for (id, _) in rows.snapshot() {
+        assert_eq!(site.root_of("Mark", &id), Root::Principal(site.owner()));
     }
 }
 
@@ -193,11 +198,9 @@ fn nothing_is_made_under_the_root_of_somebody_else() {
         run.emit_set(&step("c1", "c", "n")).unwrap();
     });
     over_starts(&mut site, |site| {
-        assert_eq!(
-            slots(site),
-            ["a a1", "a a2", "a a3", "b b1", "b b2", "c c1"]
-        );
         let steps = ["a1", "a2", "a3", "b1", "b2", "c1", "x1"];
+        // A slot of the plan `x` would be under the root of the other one.
+        assert_eq!(slots(site), all(&["a", "b", "c"], &steps));
         assert_eq!(marks(site), all(&["a", "b", "c", "x"], &steps));
         assert_eq!(site.store().persister().health().trouble(), None);
         assert_eq!(site.store().status().failure, None);
@@ -205,13 +208,13 @@ fn nothing_is_made_under_the_root_of_somebody_else() {
 }
 
 #[test]
-fn what_is_made_goes_with_the_rows_of_its_own_root_only() {
+fn what_is_made_goes_with_each_row_that_it_was_made_for() {
     let mut site = two_plans("re-gone");
     site.run("ann", "t1", |run| {
         run.emit_del(&step("a1", "a", "n")).unwrap();
     });
     over_starts(&mut site, |site| {
-        assert_eq!(slots(site), ["a a2", "b b1", "b b2"]);
+        assert_eq!(slots(site), all(&["a", "b"], &["a2", "b1", "b2"]));
         assert_eq!(marks(site), all(&["a", "b"], &["a2", "b1", "b2"]));
     });
     site.run("ann", "t2", |run| run.emit_del(&plan("b", "n")).unwrap());
@@ -221,16 +224,18 @@ fn what_is_made_goes_with_the_rows_of_its_own_root_only() {
         assert!(!site.has("Step", "b1"));
     });
     // The plan, its two steps, and what was made for them.
-    assert_eq!(site.undo("t2", "u"), Ok(1 + 2 + 2 + 5));
+    assert_eq!(site.undo("t2", "u"), Ok(1 + 2 + 5 + 5));
     over_starts(&mut site, |site| {
         assert_eq!(marks(site), all(&["a", "b"], &["a2", "b1", "b2"]));
-        assert_eq!(slots(site), ["a a2", "b b1", "b b2"]);
+        assert_eq!(slots(site), all(&["a", "b"], &["a2", "b1", "b2"]));
     });
 }
 
-/// Which root a step is under only the rows say.
+/// No write is refused for the roots of the rows that it names. A row
+/// whose fields lead to two roots is under the private root, and a relation
+/// removes it with either of the rows all the same.
 #[test]
-fn a_row_that_would_go_with_one_of_another_root_is_refused() {
+fn a_row_between_two_roots_is_stored_and_goes_with_either_end() {
     let mut site = two_plans("re-cross");
     let tie = |id: &str, plan: &str, step: &str| Tie {
         id: id.into(),
@@ -242,46 +247,42 @@ fn a_row_that_would_go_with_one_of_another_root_is_refused() {
         from: from.into(),
         to: to.into(),
     };
-    let slot = |id: &str, plan: &str, step: &str| Slot {
-        id: id.into(),
-        plan_id: plan.into(),
-        step_id: step.into(),
-        count: 1,
-    };
-    let holds = |site: &Site| {
-        for told in [
-            site.persist(&tie("x", "a", "b1"), SET),
-            site.persist(&link("x", "a", "b1"), SET),
-            site.persist(&slot("x", "a", "b1"), SET),
-        ] {
-            let told = told.unwrap_err();
-            assert!(told.contains("b1"), "{told}");
-        }
-        assert_eq!(site.persist(&tie("y", "a", "a1"), SET), Ok(()));
-        assert_eq!(site.persist(&link("y", "a", "a1"), SET), Ok(()));
-    };
-    holds(&site);
+    for id in ["x", "z"] {
+        assert_eq!(site.persist(&tie(id, "a", "b1"), SET), Ok(()));
+        assert_eq!(site.persist(&link(id, "a", "b1"), SET), Ok(()));
+    }
+    assert_eq!(site.persist(&tie("y", "a", "a1"), SET), Ok(()));
+    assert_eq!(site.persist(&link("y", "a", "a1"), SET), Ok(()));
     site.flush();
+    let (private, a) = (Root::Principal(site.owner()), site.root_of("Plan", "a"));
+    assert_eq!(site.root_of("Tie", "x"), private);
+    assert_eq!(site.root_of("Tie", "y"), a);
+    // Only the field `from` of a link leads to a root.
+    assert_eq!(site.root_of("Link", "x"), a);
+    assert_eq!(site.root_of("Link", "y"), a);
     site.restart();
-    holds(&site);
+    let ties = |site: &Site| pairs(site, |tie: &Tie| tie.id.to_string());
+    let links = |site: &Site| pairs(site, |link: &Link| link.id.to_string());
+    assert_eq!(ties(&site), ["x", "y", "z"]);
+    assert_eq!(links(&site), ["x", "y", "z"]);
     site.run("ann", "t1", |run| {
         run.emit_del(&step("b1", "b", "n")).unwrap();
     });
-    assert_eq!(pairs(&site, |tie: &Tie| tie.id.to_string()), ["y"]);
-    assert_eq!(pairs(&site, |link: &Link| link.id.to_string()), ["y"]);
+    assert_eq!(ties(&site), ["y"]);
+    assert_eq!(links(&site), ["y"]);
     site.run("ann", "t2", |run| {
         run.emit_del(&step("a1", "a", "n")).unwrap();
     });
     over_starts(&mut site, |site| {
-        assert!(pairs(site, |tie: &Tie| tie.id.to_string()).is_empty());
-        assert!(pairs(site, |link: &Link| link.id.to_string()).is_empty());
+        assert!(ties(site).is_empty());
+        assert!(links(site).is_empty());
     });
 }
 
-/// The row that names comes first, and the one that it names under another
-/// root later.
+/// The row that names comes first, and the one that it names comes under
+/// another root later. Each stays where it is.
 #[test]
-fn a_row_that_another_one_waits_for_comes_under_the_same_root() {
+fn a_row_that_is_named_before_it_is_there_comes_under_its_own_root() {
     let mut site = two_plans("re-waits");
     let tie = Tie {
         id: "x".into(),
@@ -289,38 +290,40 @@ fn a_row_that_another_one_waits_for_comes_under_the_same_root() {
         step_id: "late".into(),
     };
     assert_eq!(site.persist(&tie, SET), Ok(()));
-    let refused = |site: &Site| {
-        let told = site.persist(&step("late", "b", "n"), SET).unwrap_err();
-        assert!(told.contains("Tie x"), "{told}");
-    };
-    refused(&site);
+    assert_eq!(site.persist(&step("late", "b", "n"), SET), Ok(()));
     site.flush();
     site.restart();
-    refused(&site);
-    assert_eq!(site.persist(&step("late", "a", "n"), SET), Ok(()));
-    site.flush();
-    site.restart();
+    assert_eq!(site.root_of("Tie", "x"), site.root_of("Plan", "a"));
+    assert_eq!(site.root_of("Step", "late"), site.root_of("Plan", "b"));
     assert_eq!(pairs(&site, |tie: &Tie| tie.id.to_string()), ["x"]);
+    site.run("ann", "t1", |run| {
+        run.emit_del(&step("late", "b", "n")).unwrap();
+    });
+    over_starts(&mut site, |site| {
+        assert!(pairs(site, |tie: &Tie| tie.id.to_string()).is_empty());
+    });
 }
 
-/// A peer can write what this store refuses. It is served, since its root is
-/// right, and no removal here goes over to another root because of it.
+/// A node that holds a root puts no row under it that names a row under
+/// another root. The owner would not put it there either.
 #[test]
-fn a_removal_does_not_go_over_to_another_root() {
+fn what_a_holder_writes_between_two_roots_does_not_count() {
     let (mut site, mut peer, root) = shared_with_a_peer("re-over");
     site.run("ann", "t1", |run| {
         run.emit_set(&plan("q", "n")).unwrap();
+        run.emit_set(&step("p1", "p", "n")).unwrap();
         run.emit_set(&step("q1", "q", "n")).unwrap();
     });
-    let fields = [("id", "\"x\""), ("planId", "\"p\""), ("stepId", "\"q1\"")];
-    accepted(&site.receive(vec![peer.write(root, here("Tie"), "x", &fields)]));
+    let across = [("id", "\"x\""), ("planId", "\"p\""), ("stepId", "\"q1\"")];
+    let within = [("id", "\"y\""), ("planId", "\"p\""), ("stepId", "\"p1\"")];
+    accepted(&site.receive(vec![
+        peer.write(root, here("Tie"), "x", &across),
+        peer.write(root, here("Tie"), "y", &within),
+    ]));
+    // Nobody shows the rows of a peer here. A start loads them.
     site.restart();
     let ties = |site: &Site| pairs(site, |tie: &Tie| tie.id.to_string());
-    assert_eq!(ties(&site), ["x"]);
-    site.run("ann", "t2", |run| {
-        run.emit_del(&step("q1", "q", "n")).unwrap();
-    });
-    over_starts(&mut site, |site| assert_eq!(ties(site), ["x"]));
+    over_starts(&mut site, |site| assert_eq!(ties(site), ["y"]));
     site.run("ann", "t3", |run| run.emit_del(&plan("p", "n")).unwrap());
     over_starts(&mut site, |site| assert!(ties(site).is_empty()));
 }

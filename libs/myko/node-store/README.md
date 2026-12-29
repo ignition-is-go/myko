@@ -36,38 +36,43 @@ Memory grows with every write, not only with rows. Each rewrite of one field
 of a small row added about 4.8 KB of resident memory (measured over 90,000
 rewrites).
 
-## Which rows are stored, and which will be shared
+## Which rows are stored, and which are shared
 
-A type says its kind in `#[myko_item]`. `myko::item::kind` has the rules.
+A type says nothing of it but `transient`. A row goes with the topmost
+securable row that its fields lead to. `myko::item::kind` has the rules.
 
-| Kind | What this store does with its rows |
+| The type | What this store does with its rows |
 |---|---|
-| `local`, and a type that says nothing | Stores them under the private root of the node. |
-| `shared(root)` | Founds a root for the row with its first write, and stores the row under it. |
-| `shared(below = field)` | Stores the row under the root of the row that the field names. |
+| `securable`, and no other securable type is above it | Founds a root for the row with its first write, and stores the row under it. |
+| A field leads to such a type | Stores a new row under the root of the row that the field names. A new row that names no such row, one that the store does not have, or rows under different roots is stored under the private root. |
+| None of them | Stores them under the private root of the node. |
 | `transient` | Never gets one. A server hands no write of a transient type to its default store, and this store refuses one that an override brings. |
 
 The principal that a first start founds is the private root. A folder that was
-made before types had kinds keeps every row where it is.
+made before rows had roots keeps every row where it is.
 
-A row keeps its root for good, also once it is removed. So:
+A row keeps the root of its first write, also once it is removed. No write is
+refused for where its row would go. So:
 
-- A write below a parent that the store does not have is refused when it is
-  made, with the reason. A batch can name a child before its parent.
-- A write that names a parent under another root is refused. Remove the row and
-  write a new one.
-- A row of a shared type that an earlier build stored under the private root
-  stays there, and so does what is written below it. `Status::not_shared`
-  counts these rows.
-- A write below a parent that is removed is refused. Write the parent again
-  first.
-- Every row whose removal can remove a shared row is shared and under the same
-  root. The build refuses a relation that leads elsewhere by its types. Where
-  only the rows can tell, the write is refused. An edge can name any row with an
-  end that retains or restricts.
-- `ensure_for` makes a shared row for each combination that is under one root,
-  where this node may write. A local row is made for every combination.
-- The store writes nothing under a root that another principal owns.
+- A row that is written before its parent, or with none, is under the private
+  root and stays there. When its parent is under a root later, a server that is
+  given that root does not get the row. `NetworkHealth::not_copied` and
+  `Status::not_copied` count such rows by type, and the log names each type
+  once. A row that was written before its parent is counted from its next write
+  or the next start on.
+- A row that an earlier build stored under the private root stays there, and so
+  does what is written below it. The securable rows among them are counted the
+  same way. No other server can be given access to them.
+- A row under a root that names another parent later, or none, stays under its
+  root. While only servers of the owner hold the root, the write is taken. Once
+  a server of another principal holds it, the write is refused with the reason.
+  Remove the row and write a new one.
+- A row of this server never names a parent under a root of another principal
+  when it is under a root of its own. Such a write is refused.
+- A relation removes a row with its parent wherever each of them is.
+  `ensure_for` makes a row for every combination where this node may write.
+- The store writes nothing under a root that another principal owns, unless a
+  grant lets it.
 
 ### What other nodes wrote
 
@@ -76,10 +81,14 @@ ones are a change of a row here is one rule, in `counts.rs`. An entry counts whe
 all of this holds:
 
 - The node accepted it.
-- It is under a shared root, or this node wrote it.
-- Its type is shared, and its root is one that the type may live under.
+- It is under the root of a securable row, or this node wrote it.
+- A field of its type leads to a securable type, or the type is one, and its
+  root is of a type that the type can be under.
 - It gives the row the id that it is written under.
-- The parent that it names is under the same root.
+- No parent that it names is under a root of another owner than its own root.
+  When a node of the owner of the root wrote it, that is all. When a node wrote
+  it by a grant, a parent that it names is under the same root, and none under
+  another one.
 - That root is the home of the row, which is the root of the first change of the
   row that passes the lines above, in the order in which this node stored them.
 
@@ -95,12 +104,12 @@ stays in the journal and does not count.
 
 A command that writes under several roots is one command. Its entries reach the
 disk in one commit, a crash shows it as one interrupted command, and one undo
-takes all of it back. No row leaves the node yet.
+takes all of it back.
 
 When a type becomes transient, the rows that an earlier build stored stay in
 the journal. The server does not get them, the log and the health say how many
-there are, and the health is not bad for it. Make the type local again to have
-them. A row of another type that belongs to a transient row is removed at the
+there are, and the health is not bad for it. Take `transient` away again to
+have them. A row of another type that belongs to a transient row is removed at the
 next start, because its parent is gone then.
 
 ## For the author of a command

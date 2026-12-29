@@ -457,6 +457,12 @@ fn a_holder_gives_no_access_to_the_root_of_the_owner() {
     assert!(gave.get("error").is_some(), "{gave}");
     let removed = second.try_ask(&take(&run.second, "p1", None));
     assert!(removed.get("error").is_some(), "{removed}");
+    // Also the grant that stands is not its own to give.
+    let same = second.try_ask(&give(&run.second, "p1", true, None));
+    for told in [&gave, &removed, &same] {
+        let why = told.get("error").map(ToString::to_string).unwrap_or_default();
+        assert!(why.contains("another principal owns"), "{told}");
+    }
     second.set("ConnectNote", &note("n7", "p1", "still"));
     first.until("the first shows what the second wrote then", |first| {
         shows(first, "n7")
