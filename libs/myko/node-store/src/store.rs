@@ -3272,6 +3272,39 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok(name)
     }
 
+    /// The grant that an entry under `root` rests on: none under a root of
+    /// this store's owner, and under a root of another principal the grant
+    /// that lets this node write the row of `draft`.
+    ///
+    /// The word of the owner's node can be ahead of the statements, in both
+    /// directions. So the entry rests on a grant that the word names and
+    /// that this node holds, and on no other.
+    fn resting(&self, root: &Root, draft: &Draft, id: &str) -> Result<Option<EntryId>, Fault> {
+        if self.counting.counts.read().writes_under(root) {
+            return Ok(None);
+        }
+        let (ty, subject) = (&draft.ty, &draft.subject);
+        let node = self.net.node();
+        let own = NodeId::of_first_key(&node.key());
+        let named = self.offers.writes_by(self.net.hub(), root, ty, subject);
+        let held = if node.copies(root)? {
+            node.write_grants_of(root, &own)?
+        } else {
+            Vec::new()
+        };
+        let grant = held.into_iter().find(|(grant, scope)| {
+            scope.covers(ty, subject) && named.as_ref().is_none_or(|named| named.contains(grant))
+        });
+        let Some((grant, _)) = grant else {
+            return Err(format!(
+                "{ty} {id} is under a root that another principal owns, and no grant lets this \
+                 node write it there now"
+            )
+            .into());
+        };
+        Ok(Some(grant))
+    }
+
     /// Writes the entry for one event. An event that changes nothing makes
     /// one only when somebody else than the row's last writer made it: that
     /// one then relies on the row as it is, and an undo of an earlier change
@@ -3330,35 +3363,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             edit,
             authority: Authority::Relaxed,
         };
-        // Under a root of another principal the entry rests on the grant that
-        // lets this node write it.
-        let resting = if self.counting.counts.read().writes_under(&root) {
-            None
-        } else {
-            let node = self.net.node();
-            let own = NodeId::of_first_key(&node.key());
-            // The word of the owner's node can be ahead of the statements, in
-            // both directions. So the entry rests on a grant that the word
-            // names and that this node holds, and on no other.
-            let named = self
-                .offers
-                .writes_by(self.net.hub(), &root, &ty, &draft.subject);
-            let held = if node.copies(&root)? {
-                node.write_grants_of(&root, &own)?
-            } else {
-                Vec::new()
-            };
-            let grant = held.into_iter().find(|(grant, scope)| {
-                scope.covers(&ty, &draft.subject)
-                    && named.as_ref().is_none_or(|named| named.contains(grant))
-            });
-            Some(grant.map(|(grant, _)| grant).ok_or_else(|| {
-                format!(
-                    "{ty} {id} is under a root that another principal owns, and no grant lets \
-                     this node write it there now"
-                )
-            })?)
-        };
+        let resting = self.resting(&root, &draft, &id)?;
         let (made, written) = self.append(|node| match resting {
             None => node.write_seen_from(root, draft, origin.clone(), group),
             Some(grant) => node.write_seen_under(root, grant, draft, origin.clone(), group),
