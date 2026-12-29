@@ -1,10 +1,17 @@
 //! Where a row sits in the securable tree.
 //!
 //! A row's [`Content`] is derived from relations the entity already declares:
-//! each `#[belongs_to]` field that is part of the entity tree, plus each
-//! `#[securable_via(..)]` join. Other graph edges (`owns_many`, references,
-//! `ensure_for`) do not carry access. The result names no caller, so one
-//! [`AncestryIndex`] map per type serves every caller.
+//! each `#[belongs_to]` field that is part of the entity tree, each field
+//! with `#[securable_via(Parent)]`, plus each `#[securable_via(..)]` join.
+//! Other graph edges (`owns_many`, references, `ensure_for`) do not carry
+//! access. The result names no caller, so one [`AncestryIndex`] map per type
+//! serves every caller.
+//!
+//! # The root of a row
+//!
+//! The same tree says with which securable row a row is copied to other
+//! nodes, see [`crate::item::kind`]. [`AccessTree::ways`] and
+//! [`AccessTree::root_types`] are what a store reads for that.
 
 use std::{
     any::Any,
@@ -40,6 +47,27 @@ pub struct SecurableViaRegistration {
 }
 inventory::collect!(SecurableViaRegistration);
 
+/// Emitted by `#[securable_via(Parent)]` on a field of `entity_type`: the row
+/// of `parent_type` that the field names is a parent, as for `#[belongs_to]`.
+/// Nothing is removed with it.
+pub struct SecurableLinkRegistration {
+    pub entity_type: &'static str,
+    pub parent_type: &'static str,
+    /// The field's name in JSON.
+    pub fk_field_json: &'static str,
+    pub extract_fk: FkExtractor,
+}
+inventory::collect!(SecurableLinkRegistration);
+
+/// One field of a type that names a parent in the securable tree.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub parent: &'static str,
+    /// The field's name in JSON.
+    pub field: &'static str,
+    pub fk: FkExtractor,
+}
+
 /// Application code consulted after the policy has allowed a row action.
 /// Its answer is AND-ed with that allow, so it can narrow access but never
 /// grant it.
@@ -62,8 +90,10 @@ fn registered_is_protected(entity_type: &str) -> bool {
 
 #[derive(Clone, Copy)]
 enum Edge {
+    /// A `#[belongs_to]` field, or one with `#[securable_via(Parent)]`.
     BelongsTo {
         parent: &'static str,
+        field: &'static str,
         fk: FkExtractor,
     },
     Via {
@@ -88,6 +118,11 @@ pub struct AccessTree {
     /// Types with a row that can sit under another row of the same type.
     recursive: BTreeSet<&'static str>,
     rules: HashMap<&'static str, Vec<RowRule>>,
+    /// The fields of each type that name a parent which can be under the root
+    /// of a securable row.
+    ways: HashMap<&'static str, Vec<Way>>,
+    /// The types of the root rows that a row of each type can be under.
+    root_types: HashMap<&'static str, Vec<&'static str>>,
 }
 
 impl AccessTree {
@@ -105,6 +140,7 @@ impl AccessTree {
                 &inventory::iter::<RelationRegistration>
                     .into_iter()
                     .map(|registration| &registration.relation),
+                inventory::iter::<SecurableLinkRegistration>.into_iter(),
                 inventory::iter::<SecurableViaRegistration>.into_iter(),
                 inventory::iter::<RowRuleRegistration>.into_iter(),
             )
@@ -114,6 +150,7 @@ impl AccessTree {
     fn build<'a>(
         securable: impl Iterator<Item = &'a SecurableRegistration>,
         relations: &(impl Iterator<Item = &'a Relation> + Clone),
+        links: impl Iterator<Item = &'a SecurableLinkRegistration>,
         via: impl Iterator<Item = &'a SecurableViaRegistration>,
         rules: impl Iterator<Item = &'a RowRuleRegistration>,
     ) -> Self {
@@ -123,16 +160,25 @@ impl AccessTree {
             if let Relation::BelongsTo {
                 local_type,
                 foreign_type,
+                fk_field_json,
                 extract_fk,
                 exclude_from_tree: false,
-                ..
             } = relation
             {
                 edges.entry(*local_type).or_default().push(Edge::BelongsTo {
                     parent: foreign_type,
+                    field: fk_field_json,
                     fk: *extract_fk,
                 });
             }
+        }
+        for link in links {
+            let edge = Edge::BelongsTo {
+                parent: link.parent_type,
+                field: link.fk_field_json,
+                fk: link.extract_fk,
+            };
+            edges.entry(link.entity_type).or_default().push(edge);
         }
         for declared in via {
             let parent = relations.clone().find_map(|relation| match relation {
@@ -206,7 +252,11 @@ impl AccessTree {
             affecting,
             recursive: BTreeSet::new(),
             rules: by_type,
+            ways: HashMap::new(),
+            root_types: HashMap::new(),
         };
+        tree.root_types = tree.found_root_types();
+        tree.ways = tree.found_ways();
         tree.recursive = tree
             .protected
             .iter()
@@ -229,6 +279,98 @@ impl AccessTree {
                 Edge::BelongsTo { parent, .. } => Some(*parent),
                 Edge::Via { parent, .. } => *parent,
             })
+    }
+
+    /// The types that the fields of `entity_type` lead to, at any height. The
+    /// type itself is among them when a row of it can name another.
+    fn above(&self, entity_type: &'static str) -> BTreeSet<&'static str> {
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<_> = self.field_parents(entity_type).collect();
+        while let Some(next) = pending.pop() {
+            if seen.insert(next) {
+                pending.extend(self.field_parents(next));
+            }
+        }
+        seen
+    }
+
+    /// The types that a field of `entity_type` names. A join names none: a
+    /// row that only a join reaches is copied with no securable row.
+    fn field_parents(&self, entity_type: &str) -> impl Iterator<Item = &'static str> + '_ {
+        let edges = self.edges.get(entity_type).into_iter().flatten();
+        edges.filter_map(|edge| match edge {
+            Edge::BelongsTo { parent, .. } => Some(*parent),
+            Edge::Via { .. } => None,
+        })
+    }
+
+    fn found_root_types(&self) -> HashMap<&'static str, Vec<&'static str>> {
+        let types = self.edges.keys().chain(&self.securable).copied();
+        let above: HashMap<_, _> = types.map(|ty| (ty, self.above(ty))).collect();
+        // A securable type with no other securable type above it. Its rows
+        // are the topmost securable rows.
+        let is_root = |ty: &'static str| {
+            self.securable.contains(ty)
+                && above.get(ty).is_none_or(|above| {
+                    !above
+                        .iter()
+                        .any(|other| *other != ty && self.securable.contains(other))
+                })
+        };
+        let mut found = HashMap::new();
+        for (ty, above) in &above {
+            let roots: Vec<_> = std::iter::once(*ty)
+                .chain(above.iter().copied().filter(|other| other != ty))
+                .filter(|ty| is_root(ty))
+                .collect();
+            if !roots.is_empty() {
+                found.insert(*ty, roots);
+            }
+        }
+        found
+    }
+
+    fn found_ways(&self) -> HashMap<&'static str, Vec<Way>> {
+        let mut found = HashMap::new();
+        for (ty, edges) in &self.edges {
+            let ways: Vec<_> = edges
+                .iter()
+                .filter_map(|edge| match *edge {
+                    Edge::BelongsTo { parent, field, fk }
+                        if self.root_types.contains_key(parent) =>
+                    {
+                        Some(Way { parent, field, fk })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !ways.is_empty() {
+                found.insert(*ty, ways);
+            }
+        }
+        found
+    }
+
+    /// The fields of `entity_type` that name a parent which can be under the
+    /// root of a securable row.
+    #[must_use]
+    pub fn ways(&self, entity_type: &str) -> &[Way] {
+        self.ways.get(entity_type).map_or(&[], Vec::as_slice)
+    }
+
+    /// The types of the root rows that a row of `entity_type` can be under: a
+    /// securable type with no other securable type above it, when it is the
+    /// type itself or a field leads to it. Empty for a type whose rows are
+    /// under no securable row.
+    #[must_use]
+    pub fn root_types(&self, entity_type: &str) -> &[&'static str] {
+        self.root_types.get(entity_type).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether each row of `entity_type` with no parent is a root of its own.
+    #[must_use]
+    pub fn is_root_type(&self, entity_type: &str) -> bool {
+        self.root_types(entity_type).first().is_some_and(|root| *root == entity_type)
     }
 
     /// Whether a securable type is at or above `entity_type`.
@@ -375,7 +517,7 @@ impl AccessTree {
         let mut out = Vec::new();
         for edge in self.edges.get(entity_type).into_iter().flatten() {
             match *edge {
-                Edge::BelongsTo { parent, fk } => {
+                Edge::BelongsTo { parent, fk, .. } => {
                     out.extend(fk(row.as_any()).and_then(|fk| rows.row(parent, &fk)));
                 }
                 Edge::Via {
@@ -834,6 +976,7 @@ mod tests {
             }]
             .iter(),
             &relations.iter(),
+            [].iter(),
             via.iter(),
             [].iter(),
         );

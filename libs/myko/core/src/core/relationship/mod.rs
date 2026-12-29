@@ -430,6 +430,6 @@ pub mod ancestry;
 pub(crate) use ancestry::sealed;
 pub use ancestry::{
     AccessTree, AncestryIndex, Moved, Placed, RowLookup, RowRule, RowRuleRegistration,
-    SecurableRegistration, SecurableViaRegistration, content_of, row_allows, row_allows_under,
-    same,
+    SecurableLinkRegistration, SecurableRegistration, SecurableViaRegistration, Way, content_of,
+    row_allows, row_allows_under, same,
 };

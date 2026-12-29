@@ -48,8 +48,8 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, RecordVersion, Root,
-    Seen, Sequence, Subject, TypeName,
+    ActsBy, ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, RecordVersion,
+    Root, Seen, Sequence, Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 
@@ -436,6 +436,8 @@ struct Contribution {
     migrated: bool,
     /// Whether the owner's voters decided it.
     decided: bool,
+    /// Whether a node on the list of the root's owner wrote it for the owner.
+    by_owner: bool,
     at: (ChainId, Sequence),
 }
 
@@ -542,6 +544,7 @@ impl State {
             major,
             migrated,
             decided: decided.is_some(),
+            by_owner: matches!(change.by, ActsBy::Designation(_)),
             at: (record.header().chain(), record.number()),
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
@@ -1215,6 +1218,13 @@ impl<'a> HeldChange<'a> {
     #[must_use]
     pub const fn removes(&self) -> bool {
         self.by.removal
+    }
+
+    /// Whether a node on the list of the root's owner wrote it for the owner,
+    /// and so by no grant.
+    #[must_use]
+    pub const fn is_by_owner(&self) -> bool {
+        self.by.by_owner
     }
 
     /// What it sets `field` to, with `None` for a field that it deletes. `None`
