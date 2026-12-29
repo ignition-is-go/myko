@@ -2432,21 +2432,23 @@ impl Persister for NodePersister {
         (with.is_some() || is_ours) && !is_closed
     }
 
-    fn is_gone(&self, missing: (&str, &str), named_by: (&str, &str)) -> bool {
-        // With the network off, and for a row that no other server gets, a
-        // row that is not there is gone, as in a store of one server.
-        let is_shared = |ty: &str| matches!(type_kind(ty), TypeKind::Shared(_));
-        if !self.gate.net.is_on() || !is_shared(named_by.0) {
+    fn is_gone(&self, missing: (&str, &str)) -> bool {
+        // A row that cannot come from another server is gone when it is not
+        // there, as in a store of one server.
+        if !self.can_come(missing.0) {
             return true;
         }
-        // No store holds a row of a transient type, so none comes later.
-        if type_kind(missing.0) == TypeKind::Transient {
-            return true;
-        }
-        // A row of another server can come after the rows that name it. Only
+        // It can come after the rows that name it, whatever their type. Only
         // a removal that this store holds says that it is gone.
         let missing = (missing.0.into(), missing.1.into());
         self.counts.read().is_removed(&missing)
+    }
+
+    fn can_come(&self, ty: &str) -> bool {
+        // Another server sends the rows under the roots that it shares: those
+        // of a root type and of the types below one. With the network off
+        // nothing comes.
+        self.gate.net.is_on() && matches!(type_kind(ty), TypeKind::Shared(_))
     }
 
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {

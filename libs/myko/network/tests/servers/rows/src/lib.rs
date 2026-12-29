@@ -38,6 +38,47 @@ mod secret {
     }
 }
 
+mod pin {
+    use myko::prelude::*;
+    use two_servers_types::{ConnectProject, ConnectProjectId};
+
+    /// A row that is removed with a project and is not below it in the
+    /// securable tree. It stays at the server that made it.
+    #[myko_item]
+    pub struct ConnectPin {
+        #[belongs_to(ConnectProject)]
+        #[exclude_from_tree]
+        pub project_id: ConnectProjectId,
+        pub text: String,
+    }
+}
+
+mod leaf {
+    use myko::prelude::*;
+
+    /// A row that a set owns. It stays at the server that made it.
+    #[myko_item]
+    pub struct ConnectLeaf {
+        pub text: String,
+    }
+}
+
+mod set {
+    use myko::prelude::*;
+    use two_servers_types::{ConnectProject, ConnectProjectId};
+
+    use super::leaf::ConnectLeafId;
+
+    /// A row under a project that owns rows by their ids.
+    #[myko_item]
+    pub struct ConnectSet {
+        #[belongs_to(ConnectProject)]
+        pub project_id: ConnectProjectId,
+        #[owns_many(ConnectLeaf)]
+        pub leaves: Vec<ConnectLeafId>,
+    }
+}
+
 mod commands {
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
@@ -95,5 +136,8 @@ mod commands {
 
 pub use commands::*;
 pub use file::*;
+pub use leaf::*;
 pub use note::*;
+pub use pin::*;
 pub use secret::*;
+pub use set::*;

@@ -124,20 +124,37 @@ impl Place {
 
     /// Starts the program, with `peers` as the nodes its settings name.
     pub fn start(&self, peers: &[&Self]) -> Server {
+        self.start_with(Some(peers))
+    }
+
+    /// Starts the program with the network off.
+    pub fn start_alone(&self) -> Server {
+        self.start_with(None)
+    }
+
+    fn start_with(&self, peers: Option<&[&Self]>) -> Server {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.folder.join("log"))
             .unwrap_or_else(|error| panic!("no log: {error}"));
-        let peers: Vec<_> = peers.iter().map(|peer| peer.named()).collect();
-        let mut child = Command::new(&self.program)
-            .arg("--folder")
-            .arg(self.folder.join("data"))
-            .env("MYKO_NETWORK", "1")
-            .env("MYKO_NETWORK_BIND", "127.0.0.1")
-            .env("MYKO_NETWORK_PORT", self.port.to_string())
-            .env("MYKO_NETWORK_PEERS", peers.join(","))
-            .env_remove("MYKO_NETWORK_RELAY")
+        let mut program = Command::new(&self.program);
+        program.arg("--folder").arg(self.folder.join("data"));
+        program.env_remove("MYKO_NETWORK_RELAY");
+        match peers {
+            Some(peers) => {
+                let peers: Vec<_> = peers.iter().map(|peer| peer.named()).collect();
+                program
+                    .env("MYKO_NETWORK", "1")
+                    .env("MYKO_NETWORK_BIND", "127.0.0.1")
+                    .env("MYKO_NETWORK_PORT", self.port.to_string())
+                    .env("MYKO_NETWORK_PEERS", peers.join(","));
+            }
+            None => {
+                program.env_remove("MYKO_NETWORK");
+            }
+        }
+        let mut child = program
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log)

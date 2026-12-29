@@ -81,10 +81,18 @@ refused for where its row would go. So:
   when it is under a root of its own. Such a write is refused. A row with a new
   id goes there.
 - With the network on, a row that names a parent which is not there is kept at
-  a start. The parent can be a row of another server that has not come yet.
-  The row is removed only when this store holds the removal of the parent.
-  With the network off, a start removes such a row, as a server with no
-  network does.
+  a start, when the parent is of a type that another server can send: a
+  securable root type, or a type below one. The type of the row itself does
+  not matter, and neither does `exclude_from_tree` on its field. The parent
+  can be a row of another server that has not come yet. The row is removed
+  only when this store holds the removal of the parent. With the network off,
+  a start removes such a row, as a server with no network does.
+- With the network on, a start removes no row for having no owner here, when
+  the type that owns it with `owns_many` is one that another server can send.
+  The store does not know which owner named a row once the owner is not here.
+  So a row whose owner was removed elsewhere stays. A removal that runs on
+  this server takes the owned rows as before. With the network off, a start
+  removes a row that no owner names.
 - A relation removes a row with its parent wherever each of them is.
   `ensure_for` makes a row for every combination where this node may write.
 - The store writes nothing under a root that another principal owns, unless a

@@ -873,11 +873,14 @@ fn a_start_removes_a_row_below_a_project_that_was_removed() {
     first.set("ConnectProject", &project("p1", "of the first"));
     first.set("ConnectProject", &project("p2", "stays"));
     first.set("ConnectNote", &note("n2", "p2", "stays"));
+    first.set("ConnectPin", &pin("stays", "p2"));
     first.del("ConnectProject", "p1");
     // A write below a removed project is taken, and nothing removes it while
     // the server runs.
     first.set("ConnectNote", &note("n1", "p1", "below a removed project"));
+    first.set("ConnectPin", &pin("late", "p1"));
     assert!(shows(&mut first, "n1"));
+    assert!(has(&mut first, "ConnectPin", "late"));
 
     first.kill();
     let mut first = run.first.start(&[&run.second]);
@@ -887,6 +890,171 @@ fn a_start_removes_a_row_below_a_project_that_was_removed() {
         "a row below a removed project stayed"
     );
     assert!(shows(&mut first, "n2"));
+    // The same for a row whose relation is out of the securable tree.
+    let late = has(&mut first, "ConnectPin", "late");
+    assert!(
+        !late,
+        "a row out of the tree below a removed project stayed"
+    );
+    assert!(has(&mut first, "ConnectPin", "stays"));
+
+    first.kill();
+    run.end();
+}
+
+fn has(server: &mut Server, ty: &str, id: &str) -> bool {
+    server.row(ty, id).is_some()
+}
+
+fn pin(id: &str, project: &str) -> Value {
+    json!({ "id": id, "projectId": project, "text": "a pin" })
+}
+
+fn leaf(id: &str) -> Value {
+    json!({ "id": id, "text": "a leaf" })
+}
+
+fn set(id: &str, project: &str, leaves: &[&str]) -> Value {
+    json!({ "id": id, "projectId": project, "leaves": leaves })
+}
+
+/// A row names a project with a relation that is out of the securable tree,
+/// so the row stays with its server. The project is a row of another server.
+/// No start removes the row while the project is only absent: before it came,
+/// and after the access to it was taken.
+#[test]
+fn a_row_out_of_the_tree_stays_while_its_project_is_only_absent() {
+    let run = Run::new("pin");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    first.set("ConnectProject", &project("p1", "of the first"));
+    second.set("ConnectPin", &pin("early", "p1"));
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    let early = has(&mut second, "ConnectPin", "early");
+    assert!(
+        early,
+        "the pin is gone after a start before the project came"
+    );
+
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second has the project", |second| knows(second, "p1"));
+    second.set("ConnectPin", &pin("late", "p1"));
+    let pins = |second: &mut Server, when: &str| {
+        for id in ["early", "late"] {
+            assert!(has(second, "ConnectPin", id), "the pin {id} is gone {when}");
+        }
+    };
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    pins(&mut second, "after a start with the project");
+
+    first.ask(&take(&run.second, "p1", None));
+    second.until("the second has the project no more", |second| {
+        !knows(second, "p1")
+    });
+    pins(&mut second, "when the access was taken");
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    assert!(!knows(&mut second, "p1"));
+    pins(&mut second, "after a start without the access");
+
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second has the project again", |second| {
+        knows(second, "p1")
+    });
+    pins(&mut second, "when the access was given again");
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+/// A set under a project of another server owns a row of this server. No
+/// start removes the row while the set is only absent: before the set came,
+/// and after the access to its project was taken.
+#[test]
+fn a_row_that_a_set_owns_stays_while_the_set_is_only_absent() {
+    let run = Run::new("leaf");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectSet", &set("s1", "p1", &[]));
+    // No set at the second names these. One of them is named later.
+    second.set("ConnectLeaf", &leaf("l0"));
+    second.set("ConnectLeaf", &leaf("l1"));
+    let leaves = |second: &mut Server, when: &str| {
+        for id in ["l0", "l1"] {
+            assert!(
+                has(second, "ConnectLeaf", id),
+                "the leaf {id} is gone {when}"
+            );
+        }
+    };
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    leaves(&mut second, "after a start before the set came");
+
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second has the set", |second| {
+        has(second, "ConnectSet", "s1")
+    });
+    let owns = set("s1", "p1", &["l1"]);
+    second.until("the second may write", |second| {
+        try_set(second, "ConnectSet", &owns).is_ok()
+    });
+    first.until("the first has the set with its row", |first| {
+        first.row("ConnectSet", "s1").as_ref() == Some(&owns)
+    });
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    leaves(&mut second, "after a start with the set");
+
+    first.ask(&take(&run.second, "p1", None));
+    second.until("the second has the project no more", |second| {
+        !knows(second, "p1")
+    });
+    leaves(&mut second, "when the access was taken");
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    assert!(!has(&mut second, "ConnectSet", "s1"));
+    leaves(&mut second, "after a start without the access");
+
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second has the set again", |second| {
+        second.row("ConnectSet", "s1").as_ref() == Some(&owns)
+    });
+    leaves(&mut second, "when the access was given again");
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+/// With the network off a start is as on a server with no network: it removes
+/// a row that names a project which is not there, and a row that no set
+/// names. Both kinds stay with the network on, in the two tests above.
+#[test]
+fn with_the_network_off_a_start_removes_rows_without_their_parent() {
+    let run = Run::new("off");
+    let mut first = run.first.start_alone();
+    assert_ne!(first.health().get("on"), Some(&json!(true)));
+    first.set("ConnectProject", &project("p1", "here"));
+    first.set("ConnectPin", &pin("stays", "p1"));
+    first.set("ConnectPin", &pin("loose", "p9"));
+    first.set("ConnectNote", &note("n9", "p9", "loose"));
+    first.set("ConnectLeaf", &leaf("l0"));
+    first.set("ConnectLeaf", &leaf("l1"));
+    first.set("ConnectSet", &set("s1", "p1", &["l1"]));
+    assert!(has(&mut first, "ConnectPin", "loose") && has(&mut first, "ConnectLeaf", "l0"));
+
+    first.kill();
+    let mut first = run.first.start_alone();
+    assert!(!has(&mut first, "ConnectPin", "loose"));
+    assert!(!shows(&mut first, "n9"));
+    assert!(!has(&mut first, "ConnectLeaf", "l0"));
+    assert!(has(&mut first, "ConnectPin", "stays"));
+    assert!(has(&mut first, "ConnectLeaf", "l1"));
 
     first.kill();
     run.end();

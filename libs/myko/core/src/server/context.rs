@@ -866,13 +866,21 @@ impl MykoServerContext {
             .is_none_or(|backend| backend.goes_along(with, row))
     }
 
-    /// Whether the row `missing`, which `named_by` names and which is not
-    /// here, is gone for good. The store of `named_by` says so, see
+    /// Whether the row `missing`, which another row names and which is not
+    /// here, is gone for good. The store of the missing row says so, see
     /// [`Persister::is_gone`](super::Persister::is_gone).
-    pub(crate) fn is_gone(&self, missing: (&str, &str), named_by: (&str, &str)) -> bool {
+    pub(crate) fn is_gone(&self, missing: (&str, &str)) -> bool {
         self.persisters
-            .resolve(named_by.0)
-            .is_none_or(|backend| backend.is_gone(missing, named_by))
+            .resolve(missing.0)
+            .is_none_or(|backend| backend.is_gone(missing))
+    }
+
+    /// Whether a row of the type that is not here can still come from another
+    /// server, see [`Persister::can_come`](super::Persister::can_come).
+    pub(crate) fn can_come(&self, ty: &str) -> bool {
+        self.persisters
+            .resolve(ty)
+            .is_some_and(|backend| backend.can_come(ty))
     }
 
     /// Whether the store would take `item`, which nobody asked for. A type that

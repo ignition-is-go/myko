@@ -1379,8 +1379,7 @@ impl RelationshipManager {
                             || ctx.exists_unloaded(lookup.foreign_type, &fk_value)
                         {
                             valid_count = valid_count.saturating_add(1);
-                        } else if ctx
-                            .is_gone((lookup.foreign_type, &fk_value), (child_type, &child.id()))
+                        } else if ctx.is_gone((lookup.foreign_type, &fk_value))
                             && ctx.goes_along(None, (child_type, &child.id()))
                         {
                             debug!(
@@ -1414,7 +1413,15 @@ impl RelationshipManager {
         Ok(())
     }
 
-    /// Cleanup orphaned children for `OwnsMany` relationships
+    /// Cleanup orphaned children for `OwnsMany` relationships: children that
+    /// no parent here names.
+    ///
+    /// A store that gets rows from other servers can lack the parent that
+    /// names a child ([`Persister::can_come`](super::Persister::can_come)).
+    /// Nothing says which parent named a child once the parent is not here, so
+    /// no child of such a parent type is taken for an orphan at a start. A
+    /// child whose parent was removed while this server did not see it stays.
+    /// A removal that runs here takes its children as before.
     fn cleanup_owns_many_orphans(&self, ctx: &MykoServerContext) -> Result<(), PersistError> {
         trace!(
             "RelationshipManager: cleanup_owns_many_orphans - checking {} parent types",
@@ -1435,6 +1442,13 @@ impl RelationshipManager {
                 if ctx.registry.unloaded().has_any(parent_type) {
                     info!(
                         "RelationshipManager: {} ->> {}: some parents are not loaded, so no child is taken for an orphan",
+                        parent_type, lookup.foreign_type
+                    );
+                    continue;
+                }
+                if ctx.can_come(parent_type) {
+                    debug!(
+                        "RelationshipManager: {} ->> {}: a parent can still come from another server, so no child is taken for an orphan",
                         parent_type, lookup.foreign_type
                     );
                     continue;

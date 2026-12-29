@@ -517,16 +517,26 @@ pub trait Persister: Send + Sync + 'static {
         true
     }
 
-    /// Whether the row `missing`, which the row `named_by` names and which is
-    /// not here, is gone for good. Each is a type and an id. The server asks
-    /// before it removes `named_by` for naming a row that is not there.
+    /// Whether the row `missing`, a type and an id, which another row names
+    /// and which is not here, is gone for good. The server asks the store of
+    /// the missing row before it removes the row that names it.
     ///
     /// The default is a store that only this server writes: a row that is
     /// not there was removed, or never written. A store that gets rows from
-    /// other servers says no for one that can still come, and yes only when
-    /// it holds the removal.
-    fn is_gone(&self, _missing: (&str, &str), _named_by: (&str, &str)) -> bool {
+    /// other servers says no for one that can still come
+    /// ([`Self::can_come`]), and yes only when it holds the removal.
+    fn is_gone(&self, _missing: (&str, &str)) -> bool {
         true
+    }
+
+    /// Whether a row of the type `ty` that is not here can still come from
+    /// another server. The server asks before a start removes rows for what
+    /// the rows of `ty` that are here say: with rows still to come, they do
+    /// not say all.
+    ///
+    /// The default is a store that only this server writes.
+    fn can_come(&self, _ty: &str) -> bool {
+        false
     }
 
     /// Write `records` together, durably, only if `guard` still holds in the
