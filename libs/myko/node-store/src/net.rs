@@ -249,11 +249,15 @@ impl Shared {
     }
 }
 
-/// How long the owner of a root waits for a peer to hear that it may read
-/// the root no more, in milliseconds.
+/// How long the owner of a root waits for a peer to hear that it may write
+/// less under the root, in milliseconds.
 ///
-/// The statement that ends the access is written after that. 0 is no limit:
-/// the owner waits until the peer answers or its connection is gone.
+/// The owner asks the peer to write no more and takes what it wrote until
+/// then. A peer that is not connected is asked as soon as it is. The
+/// statement that takes the right away is written when the peer has
+/// answered, or after this time. 0 is no limit: the owner waits until the
+/// peer has answered, also while the peer is away, and the change of access
+/// is not answered before.
 pub const PART_WAIT_ENV: &str = "MYKO_NETWORK_PART_WAIT_MS";
 
 /// What [`PART_WAIT_ENV`] is when it is not set.

@@ -373,39 +373,48 @@ impl Offers {
         Ok(word)
     }
 
-    /// Asks a peer to take a word that lets it write under `root` only by
-    /// the grants that are not in `parted`, before the statement that takes
-    /// those away is written. Gives the number of the ask, whose answer names
-    /// the last entry that the peer wrote under the root, and `None` when the
-    /// peer is not connected or takes no ask now.
+    /// Notes that a peer is to write under `root` no more by the grants of
+    /// `parted`, before the statement that takes those away is written. Every
+    /// word to the peer says so from now on, until [`Self::parted`]. `false`
+    /// for a peer that the settings do not name: it is told nothing.
     ///
     /// The peer reads the root on until the statement is written, so this
     /// node can copy what the peer wrote until it heard.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the journal failed.
     pub fn part<J: Journal, S: Signer>(
         &mut self,
-        hub: &mut Hub<J, S>,
+        hub: &Hub<J, S>,
         peer: &PublicKey,
         root: Root,
         parted: &Parted,
-    ) -> Result<Option<u64>, JournalError> {
+    ) -> bool {
         if !hub.is_named(peer) {
-            return Ok(None);
+            return false;
         }
         let parting = self.parting.entry(*peer).or_default();
         parting
             .entry(root)
             .or_default()
             .extend(parted.iter().copied());
+        true
+    }
+
+    /// Asks a peer to take its word now. Gives the number of the ask, whose
+    /// answer names the last entry that the peer wrote under each root that
+    /// [`Self::part`] noted, and `None` when the peer is not connected or
+    /// takes no ask now.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn ask<J: Journal, S: Signer>(
+        &mut self,
+        hub: &mut Hub<J, S>,
+        peer: &PublicKey,
+    ) -> Result<Option<u64>, JournalError> {
         let word = self.word_for(hub, peer)?;
         let ask = hub.ask(peer, KIND, encode(&word));
         if ask.is_some() {
             self.told.insert(*peer, word);
-        } else {
-            self.parted(peer, &root, parted);
         }
         Ok(ask)
     }

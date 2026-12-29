@@ -69,14 +69,16 @@ pub(super) struct Parting {
     reply: Reply,
     peer: PublicKey,
     root: Root,
-    ask: u64,
+    /// The ask that the peer has not answered yet. There is none while the
+    /// peer is not connected or takes no ask: it is asked when it does.
+    ask: Option<u64>,
     /// The grants that the peer is told to write by no more.
     grants: Parted,
     since: Instant,
     /// The last entry that the peer wrote under the root, once it answered.
     wrote: Option<u64>,
-    /// Whether the peer is gone, or answered nothing that reads.
-    is_gone: bool,
+    /// Whether the peer answered nothing that reads.
+    is_deaf: bool,
 }
 
 /// What a change of access does to the statements under a root.
@@ -122,7 +124,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
         if std::mem::take(&mut self.soon) {
             return Some(Duration::ZERO);
         }
-        Some(driver.rest())
+        // A change of access that waits for a peer is stated when its time
+        // is over, also when nothing else wakes the thread.
+        let over = crate::net::part_wait().and_then(|limit| {
+            let left = |parting: &Parting| limit.saturating_sub(parting.since.elapsed());
+            self.parting.iter().map(left).min()
+        });
+        let rest = driver.rest();
+        Some(over.map_or(rest, |over| rest.min(over)))
     }
 
     /// The first half of a round, before the commit.
@@ -201,17 +210,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn change_access(&mut self) {
         for (change, reply) in std::mem::take(&mut self.access) {
             match self.part(&change) {
-                Ok(Some((peer, root, ask, grants))) => {
+                Ok(Some((peer, root, grants))) => {
                     self.parting.push(Parting {
                         change,
                         reply,
                         peer,
                         root,
-                        ask,
+                        ask: None,
                         grants,
                         since: Instant::now(),
                         wrote: None,
-                        is_gone: false,
+                        is_deaf: false,
                     });
                     continue;
                 }
@@ -226,6 +235,22 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Err(why) => drop(reply.send(Err(why))),
             }
         }
+        // A peer whose connection is being made, or was just replaced, takes
+        // the ask a moment later.
+        for at in 0..self.parting.len() {
+            let Some(parting) = self.parting.get(at) else {
+                break;
+            };
+            if parting.ask.is_some() || parting.wrote.is_some() || parting.is_deaf {
+                continue;
+            }
+            let peer = parting.peer;
+            let asked = self.offers.ask(self.net.hub_mut(), &peer);
+            // A journal that fails says so in the round.
+            if let (Ok(ask), Some(parting)) = (asked, self.parting.get_mut(at)) {
+                parting.ask = ask;
+            }
+        }
         let limit = crate::net::part_wait();
         let node = self.net.node();
         let is_over = |parting: &Parting| {
@@ -233,14 +258,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // A journal that fails says so in the round, and nothing is
             // stated then.
             let has = |wrote: u64| last_of(node, &chain).is_ok_and(|has| has >= wrote);
-            parting.is_gone
+            parting.is_deaf
                 || parting.wrote.is_some_and(has)
                 || limit.is_some_and(|limit| parting.since.elapsed() >= limit)
         };
         let (over, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parting)
             .into_iter()
             .partition(is_over);
-        self.soon |= !waiting.is_empty();
+        // A peer that is away is asked when it connects, which wakes the
+        // thread. The others answer in a moment.
+        let is_due = |parting: &Parting| parting.ask.is_some() || parting.wrote.is_some();
+        self.soon |= waiting.iter().any(is_due);
         self.parting = waiting;
         for parting in over {
             let chain = ChainId::of(&parting.peer, &parting.root);
@@ -305,21 +333,21 @@ impl<J: Journal + Send + 'static> Worker<J> {
         })
     }
 
-    /// Asks a node to write no more by the grants that `change` takes away,
-    /// when one of them lets it write and it is connected. The change is
-    /// stated once the node has answered and this node holds what it wrote
-    /// until then. So no change that the node was answered for is cut.
+    /// Notes that a node of the settings is to write no more by the grants
+    /// that `change` takes away, when one of them lets it write. The node is
+    /// asked until it takes the ask, and the change is stated once it has
+    /// answered and this node holds what it wrote until then. So no change
+    /// that the node was answered for is cut, also when its connection is
+    /// just being made. A node that stays away is waited for no longer than
+    /// [`crate::net::part_wait`] says.
     ///
     /// A node whose last grant goes hears of that when it connects again,
     /// which it does at once: the hub ends its connection with the removal.
-    fn part(
-        &mut self,
-        change: &AccessChange,
-    ) -> Result<Option<(PublicKey, Root, u64, Parted)>, String> {
+    fn part(&mut self, change: &AccessChange) -> Result<Option<(PublicKey, Root, Parted)>, String> {
         let To::Node(peer) = &change.to else {
             return Ok(None);
         };
-        if !self.net.is_joined() || !self.net.hub().connected().any(|key| key == *peer) {
+        if !self.net.is_joined() {
             return Ok(None);
         }
         let planned = self.plan(change)?;
@@ -332,10 +360,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
             return Ok(None);
         }
         let root = planned.root;
-        let hub = self.net.hub_mut();
-        let ask = self.offers.part(hub, peer, root, &parted);
-        let ask = ask.map_err(|error| error.to_string())?;
-        Ok(ask.map(|ask| (*peer, root, ask, parted)))
+        let is_told = self.offers.part(self.net.hub(), peer, root, &parted);
+        Ok(is_told.then_some((*peer, root, parted)))
     }
 
     /// Notes what a peer answered to the word of a change of its access, or
@@ -345,24 +371,33 @@ impl<J: Journal + Send + 'static> Worker<J> {
             if parting.peer != *peer {
                 continue;
             }
-            let outcome = match answer {
-                Some((ask, _)) if ask != parting.ask => continue,
-                Some((_, outcome)) => outcome,
-                None => None,
+            let Some((ask, outcome)) = answer else {
+                // The connection is gone, and the ask with it. The peer is
+                // asked again when it is back.
+                parting.ask = None;
+                self.soon = true;
+                continue;
             };
-            // An answer of another form is no answer. The change is stated
-            // then as for a peer that is gone.
-            let heads = match outcome {
-                Some(Outcome::Body(body)) => decode_heads(body).ok(),
-                _ => None,
+            if parting.ask != Some(ask) {
+                continue;
+            }
+            parting.ask = None;
+            self.soon = true;
+            let body = match outcome {
+                Some(Outcome::Body(body)) => Some(body),
+                // The connection closed before the answer, or the peer takes
+                // no more asks just now. It is asked again.
+                None | Some(Outcome::Later(_)) => continue,
+                Some(_) => None,
             };
-            match heads {
+            // An answer of another form is no answer, and asking again
+            // brings no other. The change is stated without it.
+            match body.and_then(|body| decode_heads(body).ok()) {
                 Some(heads) => {
                     parting.wrote = Some(heads.get(&parting.root).copied().unwrap_or(0));
                 }
-                None => parting.is_gone = true,
+                None => parting.is_deaf = true,
             }
-            self.soon = true;
         }
     }
 
