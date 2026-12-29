@@ -863,3 +863,31 @@ fn a_holder_writes_below_a_project_before_it_comes() {
     second.kill();
     run.end();
 }
+
+/// With the network on, a start still removes a row below a parent that the
+/// store knows was removed. Only a parent that never came keeps its rows.
+#[test]
+fn a_start_removes_a_row_below_a_project_that_was_removed() {
+    let run = Run::new("removed");
+    let mut first = run.first.start(&[&run.second]);
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectProject", &project("p2", "stays"));
+    first.set("ConnectNote", &note("n2", "p2", "stays"));
+    first.del("ConnectProject", "p1");
+    // A write below a removed project is taken, and nothing removes it while
+    // the server runs.
+    first.set("ConnectNote", &note("n1", "p1", "below a removed project"));
+    assert!(shows(&mut first, "n1"));
+
+    first.kill();
+    let mut first = run.first.start(&[&run.second]);
+    assert_eq!(first.health()["on"], json!(true));
+    assert!(
+        !shows(&mut first, "n1"),
+        "a row below a removed project stayed"
+    );
+    assert!(shows(&mut first, "n2"));
+
+    first.kill();
+    run.end();
+}
