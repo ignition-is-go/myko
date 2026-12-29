@@ -2432,6 +2432,23 @@ impl Persister for NodePersister {
         (with.is_some() || is_ours) && !is_closed
     }
 
+    fn is_gone(&self, missing: (&str, &str), named_by: (&str, &str)) -> bool {
+        // With the network off, and for a row that no other server gets, a
+        // row that is not there is gone, as in a store of one server.
+        let is_shared = |ty: &str| matches!(type_kind(ty), TypeKind::Shared(_));
+        if !self.gate.net.is_on() || !is_shared(named_by.0) {
+            return true;
+        }
+        // No store holds a row of a transient type, so none comes later.
+        if type_kind(missing.0) == TypeKind::Transient {
+            return true;
+        }
+        // A row of another server can come after the rows that name it. Only
+        // a removal that this store holds says that it is gone.
+        let missing = (missing.0.into(), missing.1.into());
+        self.counts.read().is_removed(&missing)
+    }
+
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
         self.persist_record(EventRecord {
             event,
@@ -3739,6 +3756,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn take_in(&mut self) -> Result<(), JournalError> {
         let changed = self.counting.count(self.net.node_mut())?;
         self.changes_lists |= changed;
+        let late = self.counting.counts.write().take_late();
+        if !late.is_empty() {
+            locked(&self.places).came_late(late);
+        }
         for out in std::mem::take(&mut self.counting.refused_own) {
             let (ty, id) = &out.row;
             tracing::warn!(

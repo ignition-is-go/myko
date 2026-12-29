@@ -21,12 +21,17 @@
 //!
 //! # The parent line
 //!
+//! What the owner of this store wrote under a root of its own passes the
+//! line on every node of that owner, whatever it names and whatever comes
+//! later. A write that the store took stays a change of its row. The line
+//! judges entries of others.
+//!
 //! The owner of a root says where its rows are: a row keeps the root of its
 //! first write there, whatever it names later (see [`crate::places`]). So an
-//! entry of a node on the owner's list passes the line with any parent, or
-//! with none, as long as no parent that it names is under a root of another
-//! owner, the private root of this node included. Nobody puts a row below a
-//! row of somebody else.
+//! entry of a node on the list of another owner passes the line with any
+//! parent, or with none, as long as no parent that it names is under a root
+//! of another owner than its own, the private root of this node included.
+//! Nobody puts a row below a row of somebody else.
 //!
 //! An entry that rests on a grant is held to more: a holder puts no row
 //! under a root that the row's parents are not under. A parent that it names
@@ -108,17 +113,30 @@ impl Reason {
 /// A row, by the name that its type has now and its id.
 pub type RowKey = (Arc<str>, Arc<str>);
 
-/// What an entry says of the parents of its row, as far as the parent line
-/// asks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Parents {
-    /// It sets no field that leads to a parent.
-    Unasked,
+/// What an entry says of the parents of its row: each field that leads to a
+/// parent and that the entry sets, by the place of the field among the ways
+/// of its type, with the parent that it names. `None` is a field that the
+/// entry deletes or sets to no id. An entry that sets no such field says
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Parents(Box<[(u32, Option<RowKey>)]>);
+
+impl Parents {
     /// The parents that it names, each by its type and its id.
-    Named(Box<[RowKey]>),
-    /// It names none, and deletes a field that leads to one or sets it to no
-    /// id.
-    Broken,
+    fn named(&self) -> impl Iterator<Item = &RowKey> {
+        self.0.iter().filter_map(|(_, parent)| parent.as_ref())
+    }
+
+    /// Whether it sets a field that leads to a parent.
+    fn is_asked(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// Whether it names no parent, and deletes a field that leads to one or
+    /// sets it to no id.
+    fn is_broken(&self) -> bool {
+        self.is_asked() && self.named().next().is_none()
+    }
 }
 
 /// One change as this module takes it.
@@ -189,6 +207,8 @@ struct Candidate {
     parents: Parents,
     /// Whether a node of the owner of the root wrote it.
     by_owner: bool,
+    /// Whether it removes the row.
+    removes: bool,
     /// Whether it can be the one that decides the home of its row. The removal
     /// of a row that the store does not have is under the private root, and
     /// says nothing of where the row is.
@@ -275,6 +295,9 @@ pub struct Counts {
     own_out: BTreeMap<u64, OwnOut>,
     /// Those that are new since [`Self::take_own_out`] was last asked.
     own_fresh: Vec<u64>,
+    /// Rows under the private root that may have a parent under a thing
+    /// since they were last taken: the parent came after the row.
+    late: Vec<RowKey>,
 }
 
 /// A change that this store wrote and that does not count.
@@ -306,25 +329,18 @@ fn known(ty: &TypeName) -> Option<Known> {
 /// the entry sets a field to: `None` when it does not name the field, and
 /// `Some(None)` when it deletes it.
 fn parents_in<'a>(ways: &[Way], sets: impl Fn(&str) -> Option<Option<&'a [u8]>>) -> Parents {
-    let mut named = Vec::new();
-    let mut is_broken = false;
-    for way in ways {
+    let mut set = Vec::new();
+    for (at, way) in ways.iter().enumerate() {
         let Some(value) = sets(way.field) else {
             continue;
         };
         let id = value.and_then(|value| serde_json::from_slice::<String>(value).ok());
-        match id {
-            Some(id) => named.push((Arc::from(way.parent), Arc::from(id))),
-            None => is_broken = true,
-        }
+        let parent = id.map(|id| (Arc::from(way.parent), Arc::from(id)));
+        // NOTE(ts): a type has a field for each way, so more than fit here
+        // are more than a type can have.
+        set.push((u32::try_from(at).unwrap_or(u32::MAX), parent));
     }
-    if !named.is_empty() {
-        Parents::Named(named.into())
-    } else if is_broken {
-        Parents::Broken
-    } else {
-        Parents::Unasked
-    }
+    Parents(set.into())
 }
 
 impl Counts {
@@ -346,6 +362,7 @@ impl Counts {
             reasons: BTreeMap::new(),
             own_out: BTreeMap::new(),
             own_fresh: Vec::new(),
+            late: Vec::new(),
         }
     }
 
@@ -489,6 +506,91 @@ impl Counts {
         self.rows.get(row)?.home.map(|(root, _)| root)
     }
 
+    /// Whether the store knows that the row was removed: it has a home, and
+    /// the newest change that counts there removes it. A row that is not here
+    /// for another reason, as one that never came or one whose root this node
+    /// reads no more, is not removed.
+    pub fn is_removed(&self, row: &RowKey) -> bool {
+        let Some(held) = self.rows.get(row) else {
+            return false;
+        };
+        let Some((home, _)) = held.home else {
+            return false;
+        };
+        let mut newest = held.candidates.iter().rev();
+        let last = newest.find(|candidate| candidate.root == home && self.counts(candidate.at));
+        last.is_some_and(|candidate| candidate.removes)
+    }
+
+    /// The rows with an entry under the thing that a node of its owner wrote
+    /// while the row was not below a row of the thing: the row named a parent
+    /// under another root, or none under this one. By type.
+    ///
+    /// Whoever is given the thing gets every entry under it, so such a row
+    /// tells them what was written of it at that time. It stays such a row
+    /// when it is removed, and when it names its first parent again.
+    ///
+    /// A parent counts where it is now: one that was not there when the entry
+    /// was written and is under the thing now makes nothing of this.
+    pub fn astray(&self, thing: &ThingId) -> BTreeMap<Arc<str>, HashSet<Arc<str>>> {
+        let mut found: BTreeMap<Arc<str>, HashSet<Arc<str>>> = BTreeMap::new();
+        let Some(root) = self.root_at.get(&Root::Thing(*thing)).copied() else {
+            return found;
+        };
+        for (row, held) in &self.rows {
+            if self.strays(root, held) {
+                let rows = found.entry(Arc::clone(&row.0)).or_default();
+                rows.insert(Arc::clone(&row.1));
+            }
+        }
+        found
+    }
+
+    /// Whether an entry of the owner under `root` left the row with no parent
+    /// under it, or with one under another root.
+    fn strays(&self, root: u32, held: &Row) -> bool {
+        // The parent that each way names, as the entries so far leave it.
+        let mut names: Vec<Option<&RowKey>> = Vec::new();
+        let mut is_first = true;
+        for candidate in held.candidates.iter().filter(|held| held.root == root) {
+            if !candidate.by_owner && !self.counts(candidate.at) {
+                continue;
+            }
+            if self.ways_at(candidate.named).is_empty() {
+                // A row of a root type is the root itself.
+                return false;
+            }
+            if candidate.removes {
+                names.clear();
+                is_first = true;
+                continue;
+            }
+            Self::name(&mut names, &candidate.parents);
+            let is_judged = candidate.by_owner && (is_first || candidate.parents.is_asked());
+            is_first = false;
+            if !is_judged {
+                continue;
+            }
+            let mut homes = names.iter().flatten().map(|parent| self.home_at(parent));
+            let is_out = homes
+                .clone()
+                .any(|home| home.is_some_and(|home| home != root && home != PRIVATE));
+            if is_out || !homes.any(|home| home == Some(root)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The ways of the type at this index of [`Self::named`].
+    fn ways_at(&self, named: u32) -> &'static [Way] {
+        let known = usize::try_from(named)
+            .ok()
+            .and_then(|at| self.named.get(at));
+        let shared = known.and_then(|known| known.as_ref()?.shared);
+        shared.map_or(&[], |shared| shared.ways)
+    }
+
     /// Whether an entry of the row does not count. `name` is the one that the
     /// entries give its type.
     pub fn leaves_out(&self, package: &str, name: &str, id: &str) -> bool {
@@ -545,7 +647,7 @@ impl Counts {
         // does not set.
         // The owner of a root says where its rows are, so a row of its node
         // can name no parent at all.
-        let is_broken = !said.by_owner && said.parents == Parents::Broken;
+        let is_broken = !said.by_owner && said.parents.is_broken();
         (shared.ways.len() == 1 && is_broken).then_some(Reason::Parent)
     }
 
@@ -566,6 +668,64 @@ impl Counts {
         fresh
             .filter_map(|at| self.own_out.get(&at).cloned())
             .collect()
+    }
+
+    /// The rows under the private root whose parent came after them and is
+    /// under a thing, as far as they came to be so since this was last asked.
+    /// Such a row stays under the private root: a row keeps the root of its
+    /// first write. Its parents are under one thing, as [`crate::places`]
+    /// asks of a row that it counts.
+    pub fn take_late(&mut self) -> Vec<RowKey> {
+        let mut late = std::mem::take(&mut self.late);
+        late.sort_unstable();
+        late.dedup();
+        late.retain(|row| self.is_behind(row));
+        late
+    }
+
+    /// Whether the row is live under the private root, and the parents that
+    /// it names now are under one thing.
+    fn is_behind(&self, row: &RowKey) -> bool {
+        let Some(held) = self.rows.get(row) else {
+            return false;
+        };
+        if held.home.map(|(home, _)| home) != Some(PRIVATE) {
+            return false;
+        }
+        // The parent that each way names, as the entries that count leave it.
+        let mut names: Vec<Option<&RowKey>> = Vec::new();
+        let mut is_live = false;
+        for candidate in &held.candidates {
+            if candidate.root != PRIVATE || !self.counts(candidate.at) {
+                continue;
+            }
+            is_live = !candidate.removes;
+            if candidate.removes {
+                names.clear();
+            }
+            Self::name(&mut names, &candidate.parents);
+        }
+        let homes = names
+            .iter()
+            .flatten()
+            .filter_map(|parent| self.home_at(parent));
+        let mut things = homes.filter(|home| *home != PRIVATE);
+        let first = things.next();
+        is_live && first.is_some() && things.all(|home| Some(home) == first)
+    }
+
+    /// Puts the parents that an entry names in the place of those that the
+    /// entries before it named, each way for itself.
+    fn name<'a>(names: &mut Vec<Option<&'a RowKey>>, parents: &'a Parents) {
+        for (way, parent) in &parents.0 {
+            let way = usize::try_from(*way).unwrap_or(usize::MAX);
+            if names.len() <= way {
+                names.resize(way.saturating_add(1), None);
+            }
+            if let Some(name) = names.get_mut(way) {
+                *name = parent.as_ref();
+            }
+        }
     }
 
     fn note_own(&mut self, said: &Said, known: Option<&Known>) {
@@ -617,13 +777,22 @@ impl Counts {
             }
             return;
         }
-        if let Parents::Named(named) = &said.parents {
-            for parent in named {
-                let below = self.below.entry(parent.clone()).or_default();
-                below.insert(row.clone());
-            }
+        for parent in said.parents.named() {
+            let below = self.below.entry(parent.clone()).or_default();
+            below.insert(row.clone());
         }
         let root = self.root(said.root);
+        // A parent that is under a thing by now came before this entry was
+        // counted and after its row was placed.
+        let is_thing = |home: Option<u32>| home.is_some_and(|home| home != PRIVATE);
+        if root == PRIVATE
+            && said
+                .parents
+                .named()
+                .any(|parent| is_thing(self.home_at(parent)))
+        {
+            self.late.push(row.clone());
+        }
         let candidate = Candidate {
             at: said.at,
             entry: said.entry,
@@ -631,6 +800,7 @@ impl Counts {
             root,
             parents: said.parents,
             by_owner: said.by_owner,
+            removes: said.removes,
             settles: !(said.removes && root == PRIVATE),
         };
         let passes = self.passes(&candidate);
@@ -662,12 +832,17 @@ impl Counts {
         if candidate.root == PRIVATE {
             return true;
         }
-        let Parents::Named(named) = &candidate.parents else {
+        if candidate.parents.named().next().is_none() {
             return true;
-        };
+        }
         let owner = self.owner_at(candidate.root);
+        // What the owner of this store wrote under a root of its own counts
+        // on its nodes, whatever comes later.
+        if candidate.by_owner && owner.is_some() && owner == self.owner_at(PRIVATE) {
+            return true;
+        }
         let mut is_under = false;
-        for parent in named {
+        for parent in candidate.parents.named() {
             match self.home_at(parent) {
                 None => {}
                 Some(root) if root == candidate.root => is_under = true,
@@ -721,6 +896,13 @@ impl Counts {
                 && let Some(below) = self.below.get(&row)
             {
                 rows.extend(below.iter().cloned());
+                if root.is_some_and(|root| root != PRIVATE) {
+                    // Rows that were written before this one have their
+                    // parent now. Those under the private root stay there.
+                    let is_private = |row: &&RowKey| self.home_at(row) == Some(PRIVATE);
+                    let late: Vec<_> = below.iter().filter(is_private).cloned().collect();
+                    self.late.extend(late);
+                }
             }
         }
     }

@@ -24,6 +24,17 @@
 //! before it has a place in the queue, so one that was taken is not refused
 //! later.
 //!
+//! # Rows that were outside their root
+//!
+//! While only nodes of the owner hold a root, a row under it can name a
+//! parent outside it, or none. The entry of that write stays under the root.
+//! Whoever is given the root gets every entry under it, so the root is not
+//! given to a node of another principal then. [`Counts::astray`] finds such
+//! rows in the journal and [`Places::astray`] in the queue. The store asks
+//! both under the lock that a write takes its place under, and notes the
+//! root as lent there. So the first grant of a root and a write that moves a
+//! row have one order.
+//!
 //! # Where a row is
 //!
 //! [`crate::counts`] says it of every row that is in the journal. The writes
@@ -36,7 +47,9 @@
 //! private root and stays there. When its parents are under one root later,
 //! whoever is given that root does not get the row. [`Places::behind`] counts
 //! such rows by type, as each write and the start find them, and the first
-//! one of a type is logged.
+//! one of a type is logged. A row whose parent comes after it, from this
+//! server or from another one, is counted when the parent has its root
+//! ([`Places::came_late`]).
 //!
 //! # Rows from before
 //!
@@ -82,6 +95,9 @@ struct Waits {
     under: Under,
     /// The place of the last of them.
     last: u64,
+    /// Whether one of them leaves the row with no parent under its root, or
+    /// with one under another root. See [`Places::astray`].
+    is_astray: bool,
 }
 
 /// Where the parents that a row names are.
@@ -202,6 +218,28 @@ impl Places {
         self.waiting.contains_key(row)
     }
 
+    /// Adds the rows under `under` with a write in the queue that leaves the
+    /// row with no parent under that root, or with one under another root,
+    /// by type. [`Counts::astray`] says it of the writes that have an entry.
+    pub fn astray(&self, under: Under, found: &mut BTreeMap<Arc<str>, HashSet<Arc<str>>>) {
+        for ((ty, id), waits) in &self.waiting {
+            if waits.is_astray && self.known(waits.under) == under {
+                found
+                    .entry(Arc::clone(ty))
+                    .or_default()
+                    .insert(Arc::clone(id));
+            }
+        }
+    }
+
+    /// Notes rows under the private root whose parent came after them, and
+    /// is under the root of a securable row. They stay where they are.
+    pub fn came_late(&mut self, rows: impl IntoIterator<Item = RowKey>) {
+        for row in rows {
+            self.stays_behind(row, true);
+        }
+    }
+
     /// Notes a stored row under the private root whose parents are under
     /// one root. The start asks it of every row that it loads.
     pub fn loaded(&mut self, counts: &Counts, row: RowKey, value: &Value) {
@@ -308,6 +346,10 @@ impl Places {
         self.news.extend(news);
         for (row, mut waits) in rows {
             waits.last = place;
+            waits.is_astray |= self
+                .waiting
+                .get(&row)
+                .is_some_and(|before| before.is_astray);
             self.order.push_back((place, row.clone()));
             self.waiting.insert(row, waits);
         }
@@ -418,7 +460,9 @@ impl Looks<'_> {
             return Err(format!(
                 "{ty} {id} is under the root of a securable row of this server, and it names a \
                  row under a root that another principal owns. A row keeps the root of its \
-                 first write, so it cannot go below that row. Remove the row and write a new one"
+                 first write, so it cannot go below that row. Write a row with a new id there, \
+                 and remove this one. The id of this row stays under its root, also when the \
+                 row is removed"
             ));
         }
         if is_ours && !self.counts.is_lent(&thing) {
@@ -434,7 +478,9 @@ impl Looks<'_> {
         Err(format!(
             "{ty} {id} was first written under the root of a securable row that servers of more \
              than one principal hold, and it {now}. A row keeps the root of its first write, so \
-             those servers would go on reading it there. Remove the row and write a new one"
+             those servers would go on reading it there. Write a row with a new id in the new \
+             place, and remove this one. The id of this row stays under its root, also when the \
+             row is removed"
         ))
     }
 
@@ -461,13 +507,30 @@ impl Looks<'_> {
     }
 
     /// Notes where the row of `event` goes. `is_behind` says of a row under
-    /// the private root that its parents are under one root now.
-    fn note(&mut self, row: RowKey, under: Under, event: &MEvent, is_behind: bool) {
+    /// the private root that its parents are under one root now, and
+    /// `is_astray` of a row under another root that its parents are not
+    /// under that root.
+    fn note(
+        &mut self,
+        row: RowKey,
+        under: Under,
+        event: &MEvent,
+        (is_behind, is_astray): (bool, bool),
+    ) {
         let removed = event.change_type == MEventType::DEL;
         if under == Under::Private {
             self.behind.push((row.clone(), is_behind && !removed));
         }
-        let waits = Waits { under, last: 0 };
+        let before = self
+            .rows
+            .get(&row)
+            .or_else(|| self.places.waiting.get(&row));
+        let is_astray = is_astray || before.is_some_and(|before| before.is_astray);
+        let waits = Waits {
+            under,
+            last: 0,
+            is_astray,
+        };
         self.rows.insert(row, waits);
     }
 
@@ -498,7 +561,7 @@ impl Looks<'_> {
             let Some(held) = held else {
                 return Ok(Under::Private);
             };
-            self.note(row, held, event, false);
+            self.note(row, held, event, (false, false));
             return Ok(held);
         }
         let (led, is_foreign) = self.led(ty, event, patient)?;
@@ -506,7 +569,10 @@ impl Looks<'_> {
             // A row keeps the root of its first write.
             self.or_read_on(&row, held, (led, is_foreign))?;
             let is_behind = led.stays_behind(ty);
-            self.note(row, held, event, is_behind);
+            // A row of a root type is the root itself.
+            let is_astray =
+                held != Under::Private && kind == SharedAt::Below && led != Led::To(held);
+            self.note(row, held, event, (is_behind, is_astray));
             return Ok(held);
         }
         let under = match (led, kind) {
@@ -527,7 +593,7 @@ impl Looks<'_> {
             ));
         }
         self.or_unopened(under, ty, id)?;
-        self.note(row, under, event, false);
+        self.note(row, under, event, (false, false));
         Ok(under)
     }
 }

@@ -723,3 +723,143 @@ fn rows_cross_both_ways_while_both_run() {
     second.kill();
     run.end();
 }
+
+/// What a server says of the rows that stay with it, as the type and the
+/// count of each.
+fn not_copied(server: &mut Server) -> Value {
+    let health = server.health();
+    let told = health.get("notCopied").and_then(Value::as_array);
+    let counted = told.into_iter().flatten();
+    counted
+        .map(|told| json!([told.get("itemType"), told.get("rows")]))
+        .collect()
+}
+
+/// How often the log of a server says of a type that its rows stay with it.
+fn said_to_stay(place: &Place, ty: &str) -> usize {
+    let log = std::fs::read_to_string(place.folder.join("log")).unwrap_or_default();
+    let of_type = format!("type={ty}");
+    let said = |line: &&str| line.contains("stay with this server") && line.contains(&of_type);
+    log.lines().filter(said).count()
+}
+
+/// Whoever is given a project gets every change under its root. So a
+/// project is not given while a row under its root has a change from a time
+/// when it named another project, or none. The other server gets nothing of
+/// it, also when the rows are back, and after a start of the owner.
+#[test]
+fn a_project_is_not_given_while_a_row_below_it_was_outside() {
+    let run = Run::new("left");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    first.set("ConnectProject", &project("p1", "public"));
+    first.set("ConnectProject", &project("p2", "secret"));
+    first.set("ConnectProject", &project("p3", "nothing left it"));
+    first.set("ConnectFile", &file("f1", Some("p1"), "draft"));
+    first.set("ConnectFile", &file("f2", Some("p1"), "draft"));
+    first.set("ConnectNote", &note("n1", "p1", "draft"));
+    first.set("ConnectFile", &file("f3", Some("p3"), "draft"));
+    // Nobody else holds p1, so each of these is taken.
+    first.set("ConnectFile", &file("f1", Some("p2"), "secret of p2"));
+    first.set("ConnectFile", &file("f2", None, "private again"));
+    first.set("ConnectNote", &note("n1", "p2", "secret of p2"));
+
+    let refused = |first: &mut Server| {
+        let told = first.try_ask(&give(&run.second, "p1", false, None));
+        let why = told.get("error").map(ToString::to_string);
+        let why = why.unwrap_or_else(|| panic!("the project was given: {told}"));
+        assert!(why.contains("ConnectProject p1 is not given"), "{why}");
+        assert!(why.contains("3 rows under its root"), "{why}");
+        assert!(why.contains("(2 ConnectFile, 1 ConnectNote)"), "{why}");
+    };
+    let has_none = |second: &mut Server| {
+        let files = ["f1", "f2"].map(|id| second.row("ConnectFile", id));
+        assert_eq!(files, [None, None]);
+        assert!(!shows(second, "n1") && !knows(second, "p1") && !knows(second, "p2"));
+    };
+    refused(&mut first);
+    // A project that no row left is given. Its file shows that the second
+    // had the time to get what it is given.
+    first.ask(&give(&run.second, "p3", false, None));
+    second.until("the second shows the file of the third project", |second| {
+        second.row("ConnectFile", "f3").is_some()
+    });
+    has_none(&mut second);
+
+    // Back below the project, the changes from before are still under it.
+    first.set("ConnectFile", &file("f1", Some("p1"), "back"));
+    first.set("ConnectFile", &file("f2", Some("p1"), "back"));
+    first.set("ConnectNote", &note("n1", "p1", "back"));
+    refused(&mut first);
+    first.kill();
+    let mut first = run.first.start(&[&run.second]);
+    refused(&mut first);
+    first.set("ConnectFile", &file("f3", Some("p3"), "after the start"));
+    second.until("the second shows the file as it is now", |second| {
+        second.row("ConnectFile", "f3") == Some(file("f3", Some("p3"), "after the start"))
+    });
+    has_none(&mut second);
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+/// A holder writes below a project that it does not have yet. Each row is
+/// answered Ok and stays with the holder: over a start before the project
+/// comes, when the project comes, and over a start after the access to the
+/// project was taken. The holder counts the rows once the project is there,
+/// with one line in its log for each type, no start and no other write.
+#[test]
+fn a_holder_writes_below_a_project_before_it_comes() {
+    let run = Run::new("early");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    first.set("ConnectProject", &project("p1", "of the first"));
+    second.set("ConnectNote", &note("n5", "p1", "early"));
+    second.set("ConnectFile", &file("f5", Some("p1"), "early"));
+    let early = |second: &mut Server, when: &str| {
+        assert!(shows(second, "n5"), "the note is gone {when}");
+        let file = second.row("ConnectFile", "f5");
+        assert!(file.is_some(), "the file is gone {when}");
+    };
+
+    // The project is not there. It was not removed.
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    early(&mut second, "after a start before the project came");
+    assert_eq!(not_copied(&mut second), json!([]));
+
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second has the project", |second| knows(second, "p1"));
+    second.until("the second counts the rows that stay with it", |second| {
+        not_copied(second) == json!([["ConnectFile", 1], ["ConnectNote", 1]])
+    });
+    for ty in ["ConnectFile", "ConnectNote"] {
+        assert_eq!(said_to_stay(&run.second, ty), 1, "{ty}");
+    }
+    early(&mut second, "when the project came");
+    // A note that is written now goes to the owner, the early ones do not.
+    second.until("the second may write", |second| {
+        try_set(second, "ConnectNote", &note("n6", "p1", "later")).is_ok()
+    });
+    first.until("the first shows the later note", |first| shows(first, "n6"));
+    assert!(!shows(&mut first, "n5"));
+    assert_eq!(first.row("ConnectFile", "f5"), None);
+
+    // The project goes from the holder. Its own rows stay.
+    first.ask(&take(&run.second, "p1", None));
+    second.until("the second has the project no more", |second| {
+        !knows(second, "p1")
+    });
+    early(&mut second, "when the access was taken");
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    early(&mut second, "after a start without the access");
+    rest(500);
+    early(&mut second, "a while after that start");
+
+    first.kill();
+    second.kill();
+    run.end();
+}

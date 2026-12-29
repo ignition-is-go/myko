@@ -6,7 +6,7 @@
 //! rows that peers changed are handed to whoever shows them.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,18 +18,19 @@ use myko::{
 };
 use myko_entry::{
     Access, CONTROL, ChainId, Content, Delivery, EntryId, Grant, Holder, NodeId, Opened, PublicKey,
-    Removal, Removed, Root, Scope, Sequence, Signer as _, Statement, Subject, TypeName,
+    Removal, Removed, Root, Scope, Sequence, Signer as _, Statement, Subject, ThingId, TypeName,
 };
 use myko_journal::{Journal, JournalError};
 use myko_node::HeadReading;
 use myko_peer::{Event, Outcome};
 
-use super::{Gate, Looked, NodeKey, StoreHub, StoreNode, Worker};
+use super::{Gate, Looked, NodeKey, StoreHub, StoreNode, Worker, locked};
 use crate::{
     counts::RowKey,
     grouped::Shared,
     net::{AccessChange, Asked, Asks, Driver, JoinFor, Net, Start, To},
     offers::{Parted, decode_heads, last_of},
+    places::Under,
 };
 
 type Reply = flume::Sender<Result<(), String>>;
@@ -476,6 +477,103 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
     }
 
+    /// Notes that a root of this store's owner is held by a node of another
+    /// principal from now on, when the grant to `holder` is the first that
+    /// makes it so. Returns the thing then.
+    ///
+    /// Whoever is given a root gets every entry under it. So the root is not
+    /// given while a row under it has an entry from when the row named a
+    /// parent outside the root, or none under it: the holder would read what
+    /// was written of the row at that time.
+    ///
+    /// A write takes its place under the lock that this holds, and a row
+    /// under a root that is lent keeps its parents there
+    /// ([`crate::places`]). So each write either was looked at here, or sees
+    /// the root as lent.
+    ///
+    /// # Errors
+    ///
+    /// Returns how many rows of which types keep the root from being given.
+    fn lend(
+        &self,
+        change: &AccessChange,
+        root: Root,
+        holder: &Holder,
+    ) -> Result<Option<ThingId>, String> {
+        let Root::Thing(thing) = root else {
+            return Ok(None);
+        };
+        let node = self.net.node();
+        // While somebody else holds the root, no write moves a row out from
+        // under it, so there is nothing to find that the first grant did not.
+        if node
+            .is_held_outside(&root)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(None);
+        }
+        let own = node
+            .designated(&self.owner)
+            .map_err(|error| error.to_string())?;
+        let is_own = match holder {
+            Holder::Node(id) => {
+                own.is_some_and(|own| own.members().iter().any(|member| member.node == *id))
+            }
+            Holder::Principal(principal) => *principal == self.owner,
+        };
+        if is_own {
+            return Ok(None);
+        }
+        let places = locked(&self.places);
+        let mut counts = self.counting.counts.write();
+        let mut astray = counts.astray(&thing);
+        places.astray(Under::Thing(thing), &mut astray);
+        if astray.is_empty() {
+            counts.lend(thing, true);
+            return Ok(Some(thing));
+        }
+        drop(counts);
+        drop(places);
+        let rows: usize = astray.values().map(HashSet::len).sum();
+        let by_type: Vec<String> = astray
+            .iter()
+            .map(|(ty, rows)| format!("{} {ty}", rows.len()))
+            .collect();
+        let (ty, id) = &change.root;
+        Err(format!(
+            "{ty} {id} is not given: {rows} rows under its root have a change from a time when \
+             the row named a parent outside that root, or none under it ({}). A server that \
+             is given the root gets every change under it, and so these too, also when the row \
+             was removed since or names its first parent again. Nothing takes a change out \
+             from under a root yet, so no server of another principal can be given this row",
+            by_type.join(", ")
+        ))
+    }
+
+    /// Has the node walk a root that a holder is to write under, and states
+    /// the grant when there is one to state.
+    fn write_grant(
+        &mut self,
+        root: Root,
+        access: Access,
+        grant: Option<Grant>,
+    ) -> Result<(), String> {
+        let hub = self.net.hub_mut();
+        // What a holder writes comes back by a walk, and a node walks the
+        // roots that it was told to copy. Of its own root it copies all.
+        let walked = hub.node().wants(&root).map_err(|error| error.to_string())?;
+        let is_walked = walked.count() > 0;
+        if access == Access::Write && !is_walked {
+            hub.own(|node| node.want(root, [myko_entry::Part::All]))
+                .map_err(|error| format!("the root is not walked: {error}"))?;
+        }
+        if let Some(grant) = grant {
+            hub.own(|node| node.state(root, Statement::Grant(grant)))
+                .map_err(|error| format!("the grant was not written: {error:?}"))?;
+        }
+        Ok(())
+    }
+
     fn change_one(&mut self, change: &AccessChange) -> Result<(), String> {
         let Planned {
             root,
@@ -485,28 +583,30 @@ impl<J: Journal + Send + 'static> Worker<J> {
             stands,
             ..
         } = self.plan(change)?;
-        let hub = self.net.hub_mut();
         if let Some(access) = change.access {
-            // What a holder writes comes back by a walk, and a node walks the
-            // roots that it was told to copy. Of its own root it copies all.
-            let walked = hub.node().wants(&root).map_err(|error| error.to_string())?;
-            let is_walked = walked.count() > 0;
-            if access == Access::Write && !is_walked {
-                hub.own(|node| node.want(root, [myko_entry::Part::All]))
-                    .map_err(|error| format!("the root is not walked: {error}"))?;
+            // Before anything is written for the grant.
+            let lent = if stands {
+                None
+            } else {
+                self.lend(change, root, &holder)?
+            };
+            let grant = (!stands).then_some(Grant {
+                holder,
+                access,
+                scope,
+                not_before: None,
+                not_after: None,
+            });
+            let written = self.write_grant(root, access, grant);
+            if written.is_err()
+                && let Some(thing) = lent
+            {
+                // Nobody else holds the root after all.
+                self.counting.counts.write().lend(thing, false);
             }
-            if !stands {
-                let grant = Grant {
-                    holder,
-                    access,
-                    scope,
-                    not_before: None,
-                    not_after: None,
-                };
-                hub.own(|node| node.state(root, Statement::Grant(grant)))
-                    .map_err(|error| format!("the grant was not written: {error:?}"))?;
-            }
+            written?;
         }
+        let hub = self.net.hub_mut();
         // The new grant is stated first, so that the holder is at no time
         // without one.
         for (id, _) in removes {

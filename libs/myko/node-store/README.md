@@ -58,17 +58,33 @@ refused for where its row would go. So:
   root and stays there. When its parent is under a root later, a server that is
   given that root does not get the row. `NetworkHealth::not_copied` and
   `Status::not_copied` count such rows by type, and the log names each type
-  once. A row that was written before its parent is counted from its next write
-  or the next start on.
+  once. A row that was written before its parent is counted when the parent is
+  there, with no start and no other write.
 - A row that an earlier build stored under the private root stays there, and so
   does what is written below it. The securable rows among them are counted the
   same way. No other server can be given access to them.
 - A row under a root that names another parent later, or none, stays under its
   root. While only servers of the owner hold the root, the write is taken. Once
   a server of another principal holds it, the write is refused with the reason.
-  Remove the row and write a new one.
+  Write a row with a new id in the new place, and remove the old one. The id of
+  the old row stays under its root, also when the row is removed.
+- A server that is given a root gets every change under it. So a root is not
+  given to a server of another principal while a row under it has a change from
+  a time when the row named a parent outside that root, or none under it. That
+  holds also when the row names its first parent again, and when it is removed.
+  The refusal says how many rows of which types. Nothing takes a change out from
+  under a root yet, so such a root stays with its owner. The first grant and a
+  write that moves a row have one order: the grant sees the write and is
+  refused, or the write sees the grant and is refused. More access for a server
+  that holds the root already asks nothing again.
 - A row of this server never names a parent under a root of another principal
-  when it is under a root of its own. Such a write is refused.
+  when it is under a root of its own. Such a write is refused. A row with a new
+  id goes there.
+- With the network on, a row that names a parent which is not there is kept at
+  a start. The parent can be a row of another server that has not come yet.
+  The row is removed only when this store holds the removal of the parent.
+  With the network off, a start removes such a row, as a server with no
+  network does.
 - A relation removes a row with its parent wherever each of them is.
   `ensure_for` makes a row for every combination where this node may write.
 - The store writes nothing under a root that another principal owns, unless a
@@ -85,10 +101,12 @@ all of this holds:
 - A field of its type leads to a securable type, or the type is one, and its
   root is of a type that the type can be under.
 - It gives the row the id that it is written under.
-- No parent that it names is under a root of another owner than its own root.
-  When a node of the owner of the root wrote it, that is all. When a node wrote
-  it by a grant, a parent that it names is under the same root, and none under
-  another one.
+- What the owner of this store wrote under a root of its own counts with any
+  parent, whatever comes later. Of an entry of somebody else, no parent that
+  it names is under a root of another owner than its own root. When a node of
+  the owner of the root wrote it, that is all. When a node wrote it by a
+  grant, a parent that it names is under the same root, and none under another
+  one.
 - That root is the home of the row, which is the root of the first change of the
   row that passes the lines above, in the order in which this node stored them.
 

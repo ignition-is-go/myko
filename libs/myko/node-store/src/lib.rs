@@ -122,7 +122,8 @@
 //! under different roots, is under the private root. A write that names
 //! another parent later is refused only when a node of another principal
 //! holds the root of the row, or when that parent is under a root of another
-//! principal. The README has the list.
+//! principal. A root with a row that named a parent outside it is given to
+//! no node of another principal. The README has the list.
 //!
 //! A journal from before this has every row under the private root. They
 //! stay there with every row that is written below them. The store logs each

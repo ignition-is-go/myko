@@ -234,6 +234,12 @@ impl Shared {
             .clone()
     }
 
+    /// Whether the store is joined to a network.
+    pub fn is_on(&self) -> bool {
+        let health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        health.on
+    }
+
     pub fn set_health(&self, health: NetworkHealth) {
         *self.health.lock().unwrap_or_else(PoisonError::into_inner) = health;
     }

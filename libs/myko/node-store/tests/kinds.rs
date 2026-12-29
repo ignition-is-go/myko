@@ -39,11 +39,14 @@ use myko::{
     server::MykoServerContext,
     store::StoreRegistry,
 };
-use myko_entry::{Root, Subject, TypeName};
+use myko_entry::{Access, Keypair, Root, Signer as _, Subject, TypeName};
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{Build, Verdict};
-use myko_node_store::{NodeStore, StoreOptions};
+use myko_node_store::{
+    NodeStore, StoreOptions,
+    net::{AccessChange, To},
+};
 use myko_permissions as _;
 use myko_server::{DurableStore as _, MykoServer};
 use plan::{Plan, PlanId};
@@ -489,8 +492,8 @@ fn stays(lines: &[String], ty: &str) -> usize {
 
 /// No write is refused for where its row would go. A row that names a parent
 /// which the store does not have is under the private root, and stays there
-/// when the parent comes. The store counts it from the next start on, and
-/// logs its type once.
+/// when the parent comes. The store counts it once the parent is there, with
+/// no start and no other write of the row.
 #[test]
 fn a_row_that_is_written_before_its_parent_stays_with_the_server() {
     let folder = common::folder("kinds-no-parent");
@@ -498,14 +501,19 @@ fn a_row_that_is_written_before_its_parent_stays_with_the_server() {
     let ctx = server.ctx();
     ctx.set(&step("s", "p", "early")).unwrap();
     ctx.set(&step("r", "p", "early")).unwrap();
+    ctx.set(&sheet("h", Some("p"))).unwrap();
+    store.flush().unwrap();
+    assert!(not_copied(&store).is_empty());
     ctx.set(&plan("p", "plan")).unwrap();
+    store.flush().unwrap();
+    let early = [("Sheet".to_owned(), 1), ("Step".to_owned(), 2)];
+    assert_eq!(not_copied(&store), early);
     ctx.set(&step("t", "p", "late")).unwrap();
-    // A write of the row finds that its parent is under a root now.
-    let ((), lines) = common::logged(|| {
-        ctx.set(&step("s", "p", "again")).unwrap();
-        ctx.set(&step("r", "p", "again")).unwrap();
-    });
-    assert_eq!(stays(&lines, "Step"), 1, "{lines:?}");
+    ctx.set(&step("s", "p", "again")).unwrap();
+    ctx.set(&step("r", "p", "again")).unwrap();
+    store.flush().unwrap();
+    assert_eq!(not_copied(&store), early);
+    ctx.del(&sheet("h", Some("p"))).unwrap();
     assert_eq!(not_copied(&store), [("Step".to_owned(), 2)]);
     assert_eq!(store.status().failure, None);
     drop(ctx);
@@ -628,6 +636,185 @@ fn a_row_whose_parent_changes_keeps_its_root() {
     let found = roots(&folder);
     assert_eq!(root_of(&found, "Step", "s"), root_of(&found, "Plan", "p"));
     assert_eq!(root_of(&found, "Step", "n"), root_of(&found, "Plan", "q"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+fn other_server(seed: u8) -> To {
+    To::Node(Keypair::from_seed(&[seed; 32]).public())
+}
+
+/// Asks the store to let a server of somebody else read the plan, as a
+/// server of its owner does.
+fn give(store: &NodeStore, plan: &str) -> Result<(), String> {
+    store.change_access(AccessChange {
+        root: ("Plan".into(), plan.into()),
+        to: other_server(9),
+        access: Some(Access::Read),
+        only: None,
+    })
+}
+
+fn take(store: &NodeStore, plan: &str) -> Result<(), String> {
+    store.change_access(AccessChange {
+        root: ("Plan".into(), plan.into()),
+        to: other_server(9),
+        access: None,
+        only: None,
+    })
+}
+
+/// A server that is given a root gets every change under it. So a root is
+/// not given to another principal while a row under it has a change from a
+/// time when the row named a parent outside the root, or none under it. That
+/// holds when the row is back below its first parent, when it is removed,
+/// after a start, and when the root was given before and taken again. The
+/// refusal says how many rows of which types.
+#[test]
+fn a_root_is_not_given_while_a_row_under_it_was_outside() {
+    let folder = common::folder("kinds-give");
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    for id in [
+        "away", "none", "back", "gone", "three", "clean", "again", "q",
+    ] {
+        ctx.set(&plan(id, "plan")).unwrap();
+    }
+    // Names a plan outside its root now.
+    ctx.set(&step("a", "away", "in")).unwrap();
+    ctx.set(&step("a", "q", "of q")).unwrap();
+    // Names no plan any more.
+    ctx.set(&sheet("n", Some("none"))).unwrap();
+    ctx.set(&sheet("n", None)).unwrap();
+    // Was outside and is back.
+    ctx.set(&step("b", "back", "in")).unwrap();
+    ctx.set(&step("b", "q", "of q")).unwrap();
+    ctx.set(&step("b", "back", "in again")).unwrap();
+    // Was outside and is removed.
+    ctx.set(&step("g", "gone", "in")).unwrap();
+    ctx.set(&step("g", "q", "of q")).unwrap();
+    ctx.del(&step("g", "q", "of q")).unwrap();
+    // Two types.
+    for id in ["t1", "t2"] {
+        ctx.set(&step(id, "three", "in")).unwrap();
+        ctx.set(&step(id, "nobody", "out")).unwrap();
+    }
+    ctx.set(&sheet("t3", Some("three"))).unwrap();
+    ctx.set(&sheet("t3", Some("q"))).unwrap();
+    // Rows that never left, one of them between two plans of one root.
+    ctx.set(&step("c", "clean", "in")).unwrap();
+    ctx.set(&step("c", "clean", "changed")).unwrap();
+    ctx.set(&sheet("d", Some("clean"))).unwrap();
+    ctx.set(&step("e", "again", "in")).unwrap();
+    store.flush().unwrap();
+
+    let refused = |store: &NodeStore| {
+        for (plan, rows) in [
+            (
+                "away",
+                "1 rows under its root have a change from a time when the row named a parent outside that root, or none under it (1 Step)",
+            ),
+            ("none", "(1 Sheet)"),
+            ("back", "(1 Step)"),
+            ("gone", "(1 Step)"),
+            ("three", "3 rows under its root"),
+            ("three", "(1 Sheet, 2 Step)"),
+        ] {
+            let told = give(store, plan).unwrap_err();
+            assert!(
+                told.contains(&format!("Plan {plan} is not given")),
+                "{told}"
+            );
+            assert!(told.contains(rows), "{told}");
+        }
+    };
+    refused(&store);
+    // What was moved to q is under its first root, so q has nothing of it.
+    assert_eq!(give(&store, "q"), Ok(()));
+    // Nobody was given the roots, so a row under one still changes its parent.
+    ctx.set(&step("a", "nobody", "moved on")).unwrap();
+    assert_eq!(give(&store, "clean"), Ok(()));
+    let told = ctx.set(&step("c", "q", "out")).unwrap_err().to_string();
+    assert!(told.contains("keeps the root"), "{told}");
+    assert!(told.contains("a new id"), "{told}");
+
+    // Given, taken, and a row leaves while nobody else holds the root.
+    assert_eq!(give(&store, "again"), Ok(()));
+    assert!(ctx.set(&step("e", "q", "out")).is_err());
+    assert_eq!(take(&store, "again"), Ok(()));
+    ctx.set(&step("e", "q", "out")).unwrap();
+    ctx.set(&step("e", "again", "in again")).unwrap();
+    store.flush().unwrap();
+    let told = give(&store, "again").unwrap_err();
+    assert!(told.contains("(1 Step)"), "{told}");
+    drop(ctx);
+    close(store, server);
+
+    let (store, server, _) = start(&folder);
+    refused(&store);
+    assert!(give(&store, "again").is_err());
+    // More for one that holds the root already asks nothing again.
+    assert_eq!(give(&store, "clean"), Ok(()));
+    assert_eq!(store.status().failure, None);
+    close(store, server);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A write that moves a row out from under a root and the first grant of
+/// that root have one order. Either the grant sees the write and is
+/// refused, or the write sees the grant and is refused.
+#[test]
+fn a_give_and_a_write_that_moves_a_row_have_one_order() {
+    let folder = common::folder("kinds-give-race");
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    ctx.set(&plan("q", "plan")).unwrap();
+    let rounds = 40;
+    for round in 0..rounds {
+        ctx.set(&plan(&format!("p{round}"), "plan")).unwrap();
+        ctx.set(&step(&format!("s{round}"), &format!("p{round}"), "in"))
+            .unwrap();
+        ctx.set(&sheet(&format!("h{round}"), Some(&format!("p{round}"))))
+            .unwrap();
+    }
+    store.flush().unwrap();
+    let (mut given, mut moved) = (0, 0);
+    for round in 0..rounds {
+        let together = std::sync::Barrier::new(3);
+        let plan = format!("p{round}");
+        // The grant goes through the thread of the store, so a write that
+        // starts with it is mostly first. Some rounds let the grant lead.
+        let lead = Duration::from_micros(700 * (round % 8));
+        let (is_given, step_moved, sheet_moved) = std::thread::scope(|scope| {
+            let step_moves = scope.spawn(|| {
+                together.wait();
+                std::thread::sleep(lead);
+                ctx.set(&step(&format!("s{round}"), "q", "out")).is_ok()
+            });
+            let sheet_moves = scope.spawn(|| {
+                together.wait();
+                std::thread::sleep(lead);
+                ctx.set(&sheet(&format!("h{round}"), None)).is_ok()
+            });
+            together.wait();
+            let is_given = give(&store, &plan).is_ok();
+            (
+                is_given,
+                step_moves.join().unwrap(),
+                sheet_moves.join().unwrap(),
+            )
+        });
+        assert_eq!(
+            is_given,
+            !step_moved && !sheet_moved,
+            "round {round}: given {is_given}, the step moved {step_moved}, the sheet {sheet_moved}"
+        );
+        given += usize::from(is_given);
+        moved += usize::from(step_moved || sheet_moved);
+    }
+    println!("{given} of {rounds} roots were given, and a row moved first under {moved}");
+    assert_eq!(store.status().failure, None);
+    drop(ctx);
+    close(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

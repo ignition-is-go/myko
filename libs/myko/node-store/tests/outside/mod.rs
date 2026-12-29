@@ -31,7 +31,10 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, MemoryJournal, Ordered};
 use myko_node::{Build, Clock, Draft as NodeDraft, Entropy, Env, Identity, Node, Verdict};
-use myko_node_store::{NodeStore, StoreOptions};
+use myko_node_store::{
+    NodeStore, StoreOptions,
+    net::{AccessChange, To},
+};
 use myko_server::{DurableStore as _, MykoServer};
 
 use crate::common::{
@@ -297,6 +300,17 @@ impl Site {
 
     pub fn flush(&self) {
         self.store().flush().unwrap();
+    }
+
+    /// Asks the store to let the node of `to` read the row and what is below
+    /// it, as a server of the owner of the row does.
+    pub fn give(&self, ty: &str, id: &str, to: &Peer) -> Result<(), String> {
+        self.store().change_access(AccessChange {
+            root: (ty.into(), id.into()),
+            to: To::Node(to.key.public()),
+            access: Some(Access::Read),
+            only: None,
+        })
     }
 
     /// Runs `work` as one command of `user`, and waits until it is stored.

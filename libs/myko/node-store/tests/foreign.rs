@@ -55,6 +55,31 @@ mod remark {
 }
 use remark::Remark;
 
+/// A row between two plans.
+mod span {
+    use super::outside::plan::{Plan, PlanId};
+    use myko::prelude::*;
+
+    #[myko_item(undoable)]
+    pub struct Span {
+        #[securable_via(Plan)]
+        pub from: PlanId,
+        #[securable_via(Plan)]
+        pub to: PlanId,
+        pub name: String,
+    }
+}
+use span::Span;
+
+fn span(id: &str, from: &str, to: &str, name: &str) -> Span {
+    Span {
+        id: id.into(),
+        from: from.into(),
+        to: to.into(),
+        name: name.into(),
+    }
+}
+
 /// Restarts of both kinds, with what holds before them and after each.
 fn over_starts(site: &mut Site, holds: impl Fn(&Site, &str)) {
     holds(site, "live");
@@ -800,35 +825,46 @@ fn a_row_of_this_node_stays_when_a_peer_sends_one_with_its_type_and_id() {
 }
 
 /// A row keeps the root of its first write. While only this server holds
-/// the root, a write that names another parent is taken. Once a node of
-/// another principal holds the root, it is refused, and says why.
+/// the root, a write that names another parent is taken, and the root can be
+/// given to nobody else from then on. Once a node of another principal holds
+/// a root, a write that names another parent is refused, and says why.
 #[test]
 fn a_parent_changes_only_while_nobody_else_holds_the_root() {
     let mut site = Site::new("fo-moves");
     site.run("ann", "t-plans", |run| {
         run.emit_set(&plan("p", "one")).unwrap();
         run.emit_set(&plan("q", "two")).unwrap();
+        run.emit_set(&plan("o", "three")).unwrap();
         run.emit_set(&step("s", "p", "n")).unwrap();
         run.emit_set(&step("t", "p", "n")).unwrap();
+        run.emit_set(&step("m", "o", "n")).unwrap();
     });
     let (p, q) = (site.root_of("Plan", "p"), site.root_of("Plan", "q"));
+    let o = site.root_of("Plan", "o");
+    // Nobody else holds `o`. The step leaves it and comes back.
     assert_eq!(
-        site.persist(&step("s", "q", "moved"), MEventType::SET),
+        site.persist(&step("m", "q", "moved"), MEventType::SET),
         Ok(())
     );
     assert_eq!(
-        site.persist(&step("s", "p", "back"), MEventType::SET),
+        site.persist(&step("m", "o", "back"), MEventType::SET),
         Ok(())
     );
     site.flush();
-    assert_eq!(site.root_of("Step", "s"), p);
+    assert_eq!(site.root_of("Step", "m"), o);
+    let peer = Peer::new(9);
+    let told = site.give("Plan", "o", &peer).unwrap_err();
+    assert!(told.contains("Plan o is not given"), "{told}");
+    assert!(told.contains("(1 Step)"), "{told}");
+    assert!(!site.as_node(|node| node.is_held_outside(&o).unwrap()));
 
-    let mut peer = Peer::new(9);
-    peer.is_let_in(&mut site, &[p]);
+    assert_eq!(site.give("Plan", "p", &peer), Ok(()));
+    assert!(site.as_node(|node| node.is_held_outside(&p).unwrap()));
     let refused = |site: &Site| {
         for moved in [step("s", "q", "moved"), step("s", "nobody", "moved")] {
             let told = site.persist(&moved, MEventType::SET).unwrap_err();
             assert!(told.contains("keeps the root"), "{told}");
+            assert!(told.contains("a row with a new id"), "{told}");
             assert!(told.contains("Step s"), "{told}");
         }
         // Under its root, and under a root that nobody else holds.
@@ -856,4 +892,78 @@ fn a_parent_changes_only_while_nobody_else_holds_the_root() {
     site.flush();
     assert_eq!(site.root_of("Step", "s"), p);
     assert_eq!(site.root_of("Step", "n"), q);
+}
+
+/// A row that is written below a row which left its root goes under that
+/// root too, and the permission check puts it elsewhere. The root is not
+/// given while the row that left is under it.
+#[test]
+fn a_root_with_a_row_that_left_is_not_given_and_neither_is_what_is_below_it() {
+    let mut site = Site::new("fo-below-left");
+    site.run("ann", "t1", |run| {
+        run.emit_set(&plan("p", "one")).unwrap();
+        run.emit_set(&plan("q", "two")).unwrap();
+        run.emit_set(&step("s", "p", "in p")).unwrap();
+    });
+    site.run("ann", "t2", |run| {
+        run.emit_set(&step("s", "q", "moved to q")).unwrap();
+    });
+    let p = site.root_of("Plan", "p");
+    let peer = Peer::new(9);
+    let refused = |site: &mut Site| {
+        let told = site.give("Plan", "p", &peer).unwrap_err();
+        assert!(told.contains("(1 Step)"), "{told}");
+        assert!(!site.as_node(|node| node.is_held_outside(&p).unwrap()));
+    };
+    refused(&mut site);
+    assert_eq!(
+        site.persist(&part("late", "s", "of q"), MEventType::SET),
+        Ok(())
+    );
+    site.flush();
+    assert_eq!(site.root_of("Part", "late"), p);
+    refused(&mut site);
+    site.restart_without_the_index();
+    refused(&mut site);
+}
+
+/// What the owner of this store wrote under a root of its own counts on its
+/// nodes, whatever comes later. A row names an own plan and one that is not
+/// there. Then another principal shares a plan with that id, or one with
+/// another id.
+#[test]
+fn what_the_owner_wrote_under_its_own_root_counts_whatever_comes_later() {
+    for comes in ["x", "y"] {
+        let mut site = Site::new("fo-own-counts");
+        site.run("ann", "t1", |run| {
+            run.emit_set(&plan("p", "one")).unwrap();
+            run.emit_set(&span("a", "p", "x", "mine")).unwrap();
+            run.emit_set(&span("b", "p", "p", "first")).unwrap();
+        });
+        site.run("ann", "t2", |run| {
+            run.emit_set(&span("b", "p", "x", "second")).unwrap();
+        });
+        let (mut other, root) = plan_of_another(&mut site, build(), here("Plan"));
+        other.row(root, "Plan", comes, "theirs", &[]);
+        accepted(&site.receive(other.entries()));
+        over_starts(&mut site, |site, when| {
+            let said = format!("the plan {comes} came, {when}");
+            // A start serves the plan of the other principal.
+            let plan = site.name("Plan", comes);
+            assert!(
+                when == "live" || plan.as_deref() == Some("theirs"),
+                "{said}"
+            );
+            assert_eq!(site.name("Span", "a").as_deref(), Some("mine"), "{said}");
+            assert_eq!(site.name("Span", "b").as_deref(), Some("second"), "{said}");
+            assert_eq!(site.history("Span", "a").len(), 1, "{said}");
+            assert_eq!(site.history("Span", "b").len(), 2, "{said}");
+            assert_eq!(site.store().status().failure, None, "{said}");
+        });
+        // The row is the owner's to change as before.
+        assert_eq!(
+            site.persist(&span("a", "p", "p", "again"), MEventType::SET),
+            Ok(())
+        );
+    }
 }
