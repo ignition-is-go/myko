@@ -28,7 +28,7 @@ mod slot {
     use super::outside::{Plan, Step, plan::PlanId, step::StepId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = plan_id), undoable)]
+    #[myko_item(undoable)]
     pub struct Slot {
         #[belongs_to(Plan)]
         #[ensure_for(Plan)]
@@ -44,7 +44,7 @@ mod mark {
     use super::outside::{Plan, Step, plan::PlanId, step::StepId};
     use myko::prelude::*;
 
-    #[myko_item(local, undoable)]
+    #[myko_item(undoable)]
     pub struct Mark {
         #[ensure_for(Plan)]
         pub plan_id: PlanId,
@@ -59,7 +59,7 @@ mod tie {
     use super::outside::{Plan, Step, plan::PlanId, step::StepId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = plan_id))]
+    #[myko_item]
     pub struct Tie {
         #[belongs_to(Plan)]
         pub plan_id: PlanId,
@@ -73,7 +73,7 @@ mod link {
     use super::outside::{Plan, Step, plan::PlanId, step::StepId};
     use myko::{graph::ConcreteEndpoint, prelude::*};
 
-    #[myko_item(shared(below = from))]
+    #[myko_item]
     pub struct Link {
         #[belongs_to(Plan)]
         pub from: PlanId,

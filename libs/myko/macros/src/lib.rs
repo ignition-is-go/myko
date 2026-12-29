@@ -582,15 +582,19 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 /// ```
 ///
 /// ## Which rows leave the node
-/// `#[myko_item(shared(root))]`, `shared(below = field)`, `local` or
-/// `transient`. A type that says nothing is local. See `myko::item::kind`.
+/// Nothing is said of it but `#[myko_item(transient)]`, for a type that no
+/// store gets. A row is copied to other nodes with the topmost securable row
+/// that its fields lead to. See `myko::item::kind`.
 ///
 /// ## Row access
 /// `#[myko_item(securable)]` lets grants attach to rows of this type; rows
 /// reaching it through `#[belongs_to]` inherit them.
-/// `#[securable_via(Join, child_field -> parent_field)]` adds the row named by
-/// each `Join` row's `parent_field` (a `belongs_to`) as a parent of the row its
-/// `child_field` names. `#[myko_item(row_rule = f)]` with
+/// `#[securable_via(Parent)]` on a field says that the field holds the id of a
+/// `Parent` row, which is a parent of this row as for `#[belongs_to]`, and
+/// that nothing is removed with it. The field can be an `Option`.
+/// `#[securable_via(Join, child_field -> parent_field)]` on the type adds the
+/// row named by each `Join` row's `parent_field` (a `belongs_to`) as a parent
+/// of the row its `child_field` names. `#[myko_item(row_rule = f)]` with
 /// `fn f(&Self, EntityAction, &Who) -> bool` can only narrow an allow.
 ///
 /// ## `#[default_value(expr)]`

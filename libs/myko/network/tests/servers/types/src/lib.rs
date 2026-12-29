@@ -32,7 +32,7 @@ mod project {
     use myko::prelude::*;
 
     /// The root: whoever makes one owns it, and gives others access to it.
-    #[myko_item(shared(root))]
+    #[myko_item(securable)]
     pub struct ConnectProject {
         pub name: String,
     }

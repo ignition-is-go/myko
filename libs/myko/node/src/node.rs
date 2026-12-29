@@ -472,6 +472,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.engine.owner(root).ok().map(|owner| owner.id))
     }
 
+    /// Whether a node that is not on the list of the owner of `root` may
+    /// hold something of the root now: a statement names it, or its principal
+    /// has a grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn is_held_outside(&self, root: &Root) -> Result<bool, JournalError> {
+        self.running()?;
+        let Ok(owner) = self.engine.owner(root) else {
+            return Ok(false);
+        };
+        let own: BTreeSet<_> = owner.nodes.members().iter().map(|member| member.node).collect();
+        let holders = self.engine.holders(root);
+        Ok(holders.iter().any(|holder| !own.contains(holder)))
+    }
+
     /// The nodes this node takes as designated for `owner`.
     ///
     /// # Errors

@@ -46,7 +46,7 @@ mod remark {
         };
     }
 
-    #[myko_item(shared(below = plan_id), undoable)]
+    #[myko_item(undoable)]
     pub struct Remark {
         #[belongs_to(Plan)]
         pub plan_id: PlanId,

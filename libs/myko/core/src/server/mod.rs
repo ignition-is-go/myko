@@ -53,7 +53,7 @@ pub use durable_store::DurableStore;
 pub use log_load::{LoadSummary, LogLoad, NotLoaded};
 pub mod network;
 pub use network::{
-    Joined, Network, NetworkHealth, PeerHealth, RootAccess, RootAccessKind, RootHealth,
+    Joined, Network, NetworkHealth, NotCopied, PeerHealth, RootAccess, RootAccessKind, RootHealth,
 };
 pub mod partition;
 pub mod peer_rows;

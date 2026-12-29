@@ -1,7 +1,7 @@
 use crate::{command::CommandContext, prelude::*};
 use std::sync::Arc;
 /// Durable start of an undo epoch. Only internal server provenance establishes it.
-#[myko_item(local)]
+#[myko_item]
 pub struct UndoHistoryBoundary {}
 
 /// Establish an application-selected undo boundary after a startup migration.

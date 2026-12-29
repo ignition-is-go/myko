@@ -120,9 +120,9 @@
 //! not have is refused with a reason before it has a place, and so is one
 //! that would move a row to a parent under another root.
 //!
-//! A journal from before this has rows of shared types under the private
-//! root. They stay there with every row that is written below them. The start
-//! logs them, and [`Status::not_shared`] counts them.
+//! A journal from before this has every row under the private root. They
+//! stay there with every row that is written below them. The store logs each
+//! type that has such rows once, and [`Status::not_copied`] counts them.
 //!
 //! One commit holds what a command wrote under every root, so a crash leaves
 //! all of it or none. Its transaction is one, whatever roots its rows are

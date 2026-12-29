@@ -41,7 +41,7 @@ use tab::Tab;
 mod sheet {
     use myko::prelude::*;
 
-    #[myko_item(shared(root), undoable)]
+    #[myko_item(securable, undoable)]
     pub struct Sheet {
         pub name: String,
     }
@@ -51,7 +51,7 @@ mod tab {
     use super::sheet::{Sheet, SheetId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = sheet_id), undoable)]
+    #[myko_item(undoable)]
     pub struct Tab {
         #[belongs_to(Sheet)]
         pub sheet_id: SheetId,
@@ -62,7 +62,7 @@ mod tab {
 mod side {
     use myko::prelude::*;
 
-    #[myko_item(local, undoable)]
+    #[myko_item(undoable)]
     pub struct Side {
         pub name: String,
     }

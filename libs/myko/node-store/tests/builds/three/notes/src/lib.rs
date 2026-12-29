@@ -94,7 +94,7 @@ fn pinned_or_not(field: &str, value: Value) -> Option<Value> {
 pub mod leaflet {
     use super::*;
 
-    #[myko_item(shared(root), undoable, was("Sheet"))]
+    #[myko_item(securable, undoable, was("Sheet"))]
     pub struct Leaflet {
         pub body: String,
     }

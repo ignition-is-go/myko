@@ -337,13 +337,39 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// What `change` does to the statements that stand.
     fn plan(&self, change: &AccessChange) -> Result<Planned, String> {
         let (ty, id) = &change.root;
-        if type_kind(ty) != TypeKind::Shared(SharedAt::Root) {
-            return Err(format!("{ty} is no root type"));
+        match type_kind(ty) {
+            TypeKind::Shared(SharedAt::Root) => {}
+            TypeKind::Shared(SharedAt::Below) => {
+                return Err(format!(
+                    "{ty} is no root type: its rows are below a securable row. Access for a \
+                     server is given on the topmost securable row, and covers every row below it"
+                ));
+            }
+            TypeKind::Local | TypeKind::Transient => {
+                return Err(format!(
+                    "{ty} is no root type: it is not securable, so no server is given access \
+                     to a row of it"
+                ));
+            }
         }
-        let root = self.counting.counts.read().home(&change.root);
-        let Some(root @ Root::Thing(_)) = root else {
-            return Err(format!("the store holds no {ty} {id}"));
+        let root = match self.counting.counts.read().home(&change.root) {
+            Some(root @ Root::Thing(_)) => root,
+            Some(Root::Principal(_)) => {
+                return Err(format!(
+                    "{ty} {id} stays with this server: a build from before servers shared rows \
+                     wrote it, and a row keeps the root of its first write. So no other server \
+                     can be given access to it"
+                ));
+            }
+            None => return Err(format!("the store holds no {ty} {id}")),
         };
+        let owner = self.net.node().owner_of(&root);
+        if owner.map_err(|error| error.to_string())? != Some(self.owner) {
+            return Err(format!(
+                "{ty} {id} is under a root that another principal owns. Only a server of its \
+                 owner gives access to it or takes it away"
+            ));
+        }
         let holder = match change.to {
             To::Node(key) => Holder::Node(NodeId::of_first_key(&key)),
             To::Principal(_) if change.access.is_some() => {

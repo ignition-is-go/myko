@@ -8,7 +8,7 @@ use crate::{
     report::{ReportContext, ReportHandler},
 };
 
-#[myko_item(local)]
+#[myko_item]
 #[derive(Eq)]
 pub struct Server {
     pub version: String,

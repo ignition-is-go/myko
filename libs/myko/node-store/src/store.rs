@@ -18,8 +18,7 @@ use myko::{
     entities::undo::{UndoListChange, UndoPreviewInput},
     identity::UserId,
     item::{
-        TypeKind, goes_with_others, item_origin, item_origin_conflicts, registered_entity_types,
-        root_type, type_kind,
+        SharedAt, TypeKind, item_origin, item_origin_conflicts, registered_entity_types, type_kind,
     },
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
@@ -265,12 +264,12 @@ pub struct Status {
     /// Rows left in the journal because their type is transient now, by type.
     /// An earlier build stored them. Empty until a server has loaded the rows.
     pub transient: BTreeMap<String, u64>,
-    /// Rows of types that say they are shared and that are under the private
-    /// root of the node all the same, by type. A build from before the shared
-    /// roots wrote them, or they were written below such a row. They stay
-    /// there, so no other node gets them. Empty until a server has loaded the
-    /// rows.
-    pub not_shared: BTreeMap<String, u64>,
+    /// Rows that are securable rows or name a parent under the root of one,
+    /// and that are under the private root of the node all the same, by type.
+    /// A build from before the roots wrote them, or they were written before
+    /// their parent or without it. They stay there, so no node of another
+    /// principal gets them. Empty until a server has loaded the rows.
+    pub not_copied: BTreeMap<String, u64>,
     /// Rows that hold a collision, by type, as the last load found them.
     /// Empty until a server has loaded the rows.
     pub collisions: BTreeMap<String, u64>,
@@ -440,7 +439,6 @@ struct Left {
     undecodable: BTreeMap<String, u64>,
     collisions: BTreeMap<String, u64>,
     transient: BTreeMap<String, u64>,
-    not_shared: BTreeMap<String, u64>,
 }
 
 enum Life {
@@ -1480,7 +1478,17 @@ impl NodeStore {
     /// What the node knows of its peers and of the roots it copies.
     #[must_use]
     pub fn network_health(&self) -> NetworkHealth {
-        self.persister.gate.net.health()
+        let mut health = self.persister.gate.net.health();
+        let not_copied = locked(&self.persister.places).not_copied();
+        health.not_copied = not_copied
+            .into_iter()
+            .map(|(item_type, rows)| myko::server::NotCopied {
+                item_type,
+                rows,
+                reason: crate::places::NOT_COPIED.to_owned(),
+            })
+            .collect();
+        health
     }
 
     /// The next rows that other nodes changed, each as the node shows it now,
@@ -1577,7 +1585,7 @@ impl NodeStore {
             undecodable: left.undecodable,
             collisions: left.collisions,
             transient: left.transient,
-            not_shared: left.not_shared,
+            not_copied: locked(&self.persister.places).not_copied(),
             outside,
         }
     }
@@ -1774,7 +1782,6 @@ impl DurableStore for NodeStore {
         let mut undecodable: BTreeMap<String, Undecodable> = BTreeMap::new();
         let mut collisions: BTreeMap<String, CollidedRows> = BTreeMap::new();
         let mut transient: BTreeMap<String, u64> = BTreeMap::new();
-        let mut not_shared: BTreeMap<String, u64> = BTreeMap::new();
         for held in &held {
             let Held {
                 ty,
@@ -1795,16 +1802,14 @@ impl DurableStore for NodeStore {
                 continue;
             };
             let outcome = hand_over(load, ty, id, *now, row);
-            let is_shared = matches!(type_kind(&ty.name), TypeKind::Shared(_));
-            if outcome.is_ok() && is_shared && *is_private {
-                one_more(&mut not_shared, ty);
-            }
             if let Ok(event) = row
-                && goes_with_others(&ty.name)
+                && outcome.is_ok()
+                && *is_private
+                && matches!(type_kind(&ty.name), TypeKind::Shared(_))
             {
                 let row = (Arc::clone(&ty.name), Arc::clone(id));
                 let mut places = locked(&self.persister.places);
-                places.awaits(&self.persister.counts.read(), row, &event.item);
+                places.loaded(&self.persister.counts.read(), row, &event.item);
             }
             match outcome {
                 // A load has a place for rows of partitioned types.
@@ -1839,7 +1844,7 @@ impl DurableStore for NodeStore {
         }
         self.hold_types(load);
         log_left(&kept, &unregistered, &undecodable, &collisions);
-        log_kinds(&transient, &not_shared);
+        log_transient(&transient);
         let not_loaded = not_known(&newer)
             .into_iter()
             .chain(not_decoded(&undecodable));
@@ -1858,7 +1863,6 @@ impl DurableStore for NodeStore {
                 .map(|(ty, found)| (ty, found.count))
                 .collect(),
             transient,
-            not_shared,
         };
         Ok(())
     }
@@ -1980,23 +1984,14 @@ fn now_transient(transient: &BTreeMap<String, u64>) -> Option<String> {
     })
 }
 
-/// Logs what the kinds of types mean for the rows that are stored.
-fn log_kinds(transient: &BTreeMap<String, u64>, not_shared: &BTreeMap<String, u64>) {
+/// Logs the rows of transient types that are stored.
+fn log_transient(transient: &BTreeMap<String, u64>) {
     for (ty, rows) in transient {
         tracing::warn!(
             r#type = %ty,
             rows,
             "the type is transient and an earlier build stored rows of it; they were not loaded \
              and stay in the journal"
-        );
-    }
-    for (ty, rows) in not_shared {
-        tracing::info!(
-            r#type = %ty,
-            rows,
-            "the type says that it is shared; these rows are under the private root of this \
-             node, as a build from before the shared roots wrote them or their parents. They \
-             stay there with every row that is written below them, and no other node gets them"
         );
     }
 }
@@ -2425,8 +2420,15 @@ impl Persister for NodePersister {
         let Some(under) = home(row) else {
             return true;
         };
-        with.map_or(under == Under::Private, |with| home(with) == Some(under))
-            && !Places::is_closed(&counts, under, row.0)
+        // A relation removes a row with its parent wherever each of them is,
+        // as long as this store writes the row. A row that names a parent
+        // which is not there is removed only under a root of this store's
+        // owner: a node that copies a part of a root can lack the parent.
+        let is_ours = match under {
+            Under::Private | Under::New(_) => true,
+            Under::Thing(thing) => counts.is_ours(&thing),
+        };
+        (with.is_some() || is_ours) && !Places::is_closed(&counts, under, row.0)
     }
 
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
@@ -3008,7 +3010,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 let ty = hub.node().thing_type(root)?;
                 things.insert(*thing, ty.is_some());
                 counts.write().thing(*thing, ty, is_ours);
-                if !is_ours {
+                if is_ours {
+                    let is_lent = hub.node().is_held_outside(root)?;
+                    counts.write().lend(*thing, is_lent);
+                } else {
                     // No peer has said anything yet, so the statements alone
                     // say it until one does.
                     let grants = write_grants(hub.node(), root)?.into_iter();
@@ -3214,10 +3219,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Founds the thing that the rows placed under `new` sit under. `ty` is
     /// the type of the first row written there.
     fn found(&mut self, new: u64, ty: &TypeName) -> Result<ThingId, Fault> {
-        let name = root_type(&ty.name).ok_or_else(|| {
-            format!("{ty} is under no root type, and a write placed it under one")
-        })?;
-        let of_root = self.name(&Arc::from(name))?;
+        if type_kind(&ty.name) != TypeKind::Shared(SharedAt::Root) {
+            let why = format!("{ty} is no root type, and a write placed it under a new root");
+            return Err(why.into());
+        }
+        let of_root = self.name(&ty.name)?;
         let owner = self.owner;
         let waiting = self.opener.journal.waiting();
         let written = self.net.node_mut().found_thing(owner, of_root);
@@ -4379,14 +4385,19 @@ impl Counting {
         Ok(())
     }
 
-    /// Notes what the statements let this store write now under each thing
-    /// that another principal owns. It writes under none that it does not
+    /// Notes for each thing of this store's owner whether a node of another
+    /// principal may hold something of it now, and for each thing that
+    /// another principal owns what the statements let this store write under
+    /// it. It writes under none that it does not
     /// copy: the owner tells nobody of the removal of their last grant, so
     /// the grant that this node holds can be one that stands no more.
     fn regrant<J: Journal>(&self, node: &StoreNode<J>) -> Result<(), JournalError> {
         for thing in self.things.keys() {
             let root = Root::Thing(*thing);
-            if node.owner_of(&root)? != Some(self.owner) {
+            if node.owner_of(&root)? == Some(self.owner) {
+                let is_lent = node.is_held_outside(&root)?;
+                self.counts.write().lend(*thing, is_lent);
+            } else {
                 let mut grants = write_grants(node, &root)?;
                 if let Some(told) = self.told.get(&root) {
                     // A grant that the peers name and this node does not hold

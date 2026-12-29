@@ -37,7 +37,7 @@ use myko_server::{DurableStore as _, MykoServer};
 mod project {
     use myko::prelude::*;
 
-    #[myko_item(shared(root))]
+    #[myko_item(securable)]
     pub struct MeasProject {
         pub name: String,
     }
@@ -46,7 +46,7 @@ mod scene {
     use super::project::{MeasProject, MeasProjectId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = project_id))]
+    #[myko_item]
     pub struct MeasScene {
         #[belongs_to(MeasProject)]
         pub project_id: MeasProjectId,
@@ -57,7 +57,7 @@ mod node {
     use super::scene::{MeasScene, MeasSceneId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = scene_id))]
+    #[myko_item]
     pub struct MeasNode {
         #[belongs_to(MeasScene)]
         pub scene_id: MeasSceneId,
@@ -68,7 +68,7 @@ mod part {
     use super::node::{MeasNode, MeasNodeId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = node_id))]
+    #[myko_item]
     pub struct MeasPart {
         #[belongs_to(MeasNode)]
         pub node_id: MeasNodeId,
@@ -78,7 +78,7 @@ mod part {
 mod plain {
     use myko::prelude::*;
 
-    #[myko_item(local)]
+    #[myko_item]
     pub struct MeasPlain {
         pub name: String,
     }

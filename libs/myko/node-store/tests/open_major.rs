@@ -54,7 +54,7 @@ pub struct Task {
 pub mod job {
     use myko::{prelude::*, stored::as_is};
 
-    #[myko_item(shared(root), reads(1 = as_is))]
+    #[myko_item(securable, reads(1 = as_is))]
     pub struct Job {
         pub title: Option<String>,
     }

@@ -329,11 +329,6 @@ pub trait Eventable:
     /// Whether this item owns entity permission scopes. Computed view rows opt out.
     const HAS_ENTITY_PERMISSIONS: bool = true;
 
-    /// The root type that a shared type is under. A shared type asks its parent
-    /// for it, so a path that ends at no root does not compile. `None` for a
-    /// type that is not shared, see [`kind`](super::kind).
-    const SHARED_ROOT: Option<&'static str> = None;
-
     /// Whether no store gets a row of the type, see [`kind`](super::kind).
     const TRANSIENT: bool = false;
 

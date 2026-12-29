@@ -1,4 +1,5 @@
-//! Shared, local and transient types on a node store.
+//! Where the rows of a type go on a node store: under the root of a securable
+//! row, under the private root, or nowhere.
 //!
 //! `MYKO_NODE_STORE_KIND_HISTORIES` sets how many random histories are played,
 //! and `MYKO_NODE_STORE_KIND_SEED` the first seed. A failure names its seed.
@@ -22,6 +23,7 @@ use std::{
 
 use beat::{Beat, BeatId};
 use board::Board;
+use bridge::Bridge;
 use common::{
     held,
     other::{self, Other},
@@ -32,10 +34,7 @@ use draft::{Draft, DraftId};
 use myko::{
     command::{CommandContext, CommandHandler as _},
     entities::undo::{UndoLastTransaction, UndoTransaction},
-    item::{
-        Eventable, TypeKind, item_origin, stated_type_kind, validate_kinds_stated,
-        validate_type_kinds,
-    },
+    item::{Eventable, SharedAt, TypeKind, item_origin, type_kind, validate_type_kinds},
     prelude::{AnyItem, EventPublishing as _},
     server::MykoServerContext,
     store::StoreRegistry,
@@ -48,13 +47,14 @@ use myko_node_store::{NodeStore, StoreOptions};
 use myko_permissions as _;
 use myko_server::{DurableStore as _, MykoServer};
 use plan::{Plan, PlanId};
+use sheet::Sheet;
 use source::{Tick, TickId};
 use step::{Step, StepId};
 
 mod plan {
     use myko::prelude::*;
 
-    #[myko_item(shared(root), undoable)]
+    #[myko_item(securable, undoable)]
     pub struct Plan {
         pub name: String,
     }
@@ -64,7 +64,7 @@ mod step {
     use super::plan::{Plan, PlanId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = plan_id), undoable)]
+    #[myko_item(undoable)]
     pub struct Step {
         #[belongs_to(Plan)]
         pub plan_id: PlanId,
@@ -72,10 +72,37 @@ mod step {
     }
 }
 
+/// Names a plan and is not removed with it. It can name none.
+mod sheet {
+    use super::plan::{Plan, PlanId};
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct Sheet {
+        #[securable_via(Plan)]
+        pub plan_id: Option<PlanId>,
+        pub name: String,
+    }
+}
+
+/// A row between two plans, as one that sends a value from one to the other.
+mod bridge {
+    use super::plan::{Plan, PlanId};
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct Bridge {
+        #[securable_via(Plan)]
+        pub from: PlanId,
+        #[securable_via(Plan)]
+        pub to: PlanId,
+    }
+}
+
 mod draft {
     use myko::prelude::*;
 
-    #[myko_item(local, undoable)]
+    #[myko_item(undoable)]
     pub struct Draft {
         pub name: String,
     }
@@ -94,7 +121,7 @@ mod source {
 mod board {
     use myko::prelude::*;
 
-    #[myko_item(shared(root))]
+    #[myko_item(securable)]
     pub struct Board {
         pub name: String,
     }
@@ -126,6 +153,22 @@ fn step(id: &str, plan: &str, name: &str) -> Step {
         id: id.into(),
         plan_id: plan.into(),
         name: name.into(),
+    }
+}
+
+fn sheet(id: &str, plan: Option<&str>) -> Sheet {
+    Sheet {
+        id: id.into(),
+        plan_id: plan.map(Into::into),
+        name: "sheet".into(),
+    }
+}
+
+fn bridge(id: &str, from: &str, to: &str) -> Bridge {
+    Bridge {
+        id: id.into(),
+        from: from.into(),
+        to: to.into(),
     }
 }
 
@@ -175,7 +218,7 @@ fn chains(folder: &Path) -> usize {
 }
 
 #[test]
-fn every_type_of_the_framework_says_that_it_is_local() {
+fn every_type_of_the_framework_stays_with_the_server() {
     let framework: Vec<_> = myko::item::registered_entity_types()
         .filter(|name| {
             item_origin(name)
@@ -186,20 +229,32 @@ fn every_type_of_the_framework_says_that_it_is_local() {
         assert!(framework.contains(&name), "{name}: {framework:?}");
     }
     for name in framework {
-        assert_eq!(stated_type_kind(name), Some(TypeKind::Local), "{name}");
+        assert_eq!(type_kind(name), TypeKind::Local, "{name}");
     }
 }
 
-/// What a service calls in its own tests before it joins a network. The notes
-/// of the shared test code say nothing, so this binary does not pass.
+/// The kind of a type follows from the securable tree, and a type says
+/// nothing of it.
 #[test]
-fn a_service_that_joins_is_told_each_type_that_says_nothing() {
+fn the_kind_of_a_type_follows_from_the_securable_tree() {
     validate_type_kinds().unwrap();
-    let refused = validate_kinds_stated().unwrap_err().to_string();
-    assert_eq!(refused.lines().count(), 3, "{refused}");
-    for name in ["`EditedRow`", "`StoreNote`", "`StoreTag`"] {
-        assert!(refused.contains(name), "{refused}");
+    let root = TypeKind::Shared(SharedAt::Root);
+    let below = TypeKind::Shared(SharedAt::Below);
+    for (name, kind) in [
+        ("Plan", root),
+        ("Board", root),
+        ("Step", below),
+        ("Sheet", below),
+        ("Bridge", below),
+        ("Draft", TypeKind::Local),
+        ("StoreNote", TypeKind::Local),
+        ("Tick", TypeKind::Transient),
+        ("Beat", TypeKind::Transient),
+    ] {
+        assert_eq!(type_kind(name), kind, "{name}");
     }
+    assert_eq!(myko::item::root_types("Bridge"), ["Plan"]);
+    assert!(myko::item::root_types("Draft").is_empty());
 }
 
 #[test]
@@ -374,7 +429,7 @@ fn a_shared_row_is_under_the_root_that_it_belongs_to() {
     assert!(has::<Plan>(&ctx.registry, "p") && has::<Plan>(&ctx.registry, "q"));
     assert!(has::<Step>(&ctx.registry, "s") && has::<Step>(&ctx.registry, "t"));
     assert!(has::<Draft>(&ctx.registry, "d"));
-    assert!(store.status().not_shared.is_empty());
+    assert!(store.status().not_copied.is_empty());
     // What is written now goes where the rows from before are.
     ctx.set(&step("u", "q", "step")).unwrap();
     ctx.set(&plan("p", "again")).unwrap();
@@ -412,77 +467,157 @@ fn a_batch_can_name_a_child_before_its_parent() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// The write is refused with a reason before it has a place, so nothing waits
-/// behind it and the store goes on.
+/// How many rows of each type the store says stay with this server.
+fn not_copied(store: &NodeStore) -> Vec<(String, u64)> {
+    let health = store.network_health();
+    for told in &health.not_copied {
+        assert!(told.reason.contains("keeps the root"), "{told:?}");
+    }
+    let told = health.not_copied.into_iter();
+    let told: Vec<_> = told.map(|told| (told.item_type, told.rows)).collect();
+    let counted: Vec<_> = store.status().not_copied.into_iter().collect();
+    assert_eq!(told, counted);
+    counted
+}
+
+/// The lines that say of a type that its rows stay with this server.
+fn stays(lines: &[String], ty: &str) -> usize {
+    let of_type = format!("type={ty}");
+    let said = |line: &&String| line.contains("stay with this server") && line.contains(&of_type);
+    lines.iter().filter(said).count()
+}
+
+/// No write is refused for where its row would go. A row that names a parent
+/// which the store does not have is under the private root, and stays there
+/// when the parent comes. The store counts it from the next start on, and
+/// logs its type once.
 #[test]
-fn a_write_below_a_parent_that_the_store_does_not_have_is_refused() {
+fn a_row_that_is_written_before_its_parent_stays_with_the_server() {
     let folder = common::folder("kinds-no-parent");
     let (store, server, _) = start(&folder);
     let ctx = server.ctx();
+    ctx.set(&step("s", "p", "early")).unwrap();
+    ctx.set(&step("r", "p", "early")).unwrap();
     ctx.set(&plan("p", "plan")).unwrap();
-    store.flush().unwrap();
-    let before = store.status().entries;
-    let persist = |row: &Step| {
-        let event = myko::wire::MEvent::from_item(row, myko::wire::MEventType::SET, "h");
-        store.persister().persist(event)
-    };
-    let refused = persist(&step("s", "nobody", "step")).unwrap_err();
-    assert!(
-        refused.message.contains("the store has no such row"),
-        "{refused}"
-    );
-    assert_eq!(store.status().pending, 0);
-    // A whole batch is refused when one of its writes has no root.
-    let run = command(&Arc::new(server.ctx()), "ann", "tx");
-    let items: Vec<Arc<dyn AnyItem>> = vec![
-        Arc::new(draft("d", "draft")),
-        Arc::new(step("t", "nobody", "step")),
-    ];
-    assert!(run.emit_set_any_batch(items).is_err());
-    drop(run);
-    store.flush().unwrap();
-    assert_eq!(store.status().entries, before);
+    ctx.set(&step("t", "p", "late")).unwrap();
+    // A write of the row finds that its parent is under a root now.
+    let ((), lines) = common::logged(|| {
+        ctx.set(&step("s", "p", "again")).unwrap();
+        ctx.set(&step("r", "p", "again")).unwrap();
+    });
+    assert_eq!(stays(&lines, "Step"), 1, "{lines:?}");
+    assert_eq!(not_copied(&store), [("Step".to_owned(), 2)]);
     assert_eq!(store.status().failure, None);
-    // The store takes what has a root.
-    persist(&step("s", "p", "step")).unwrap();
-    store.flush().unwrap();
-    assert!(store.status().entries > before);
     drop(ctx);
     close(store, server);
     let found = roots(&folder);
-    assert_eq!(root_of(&found, "Step", "s"), root_of(&found, "Plan", "p"));
-    assert!(!found.contains_key(&("Step".to_owned(), "t".to_owned())));
+    let p = root_of(&found, "Plan", "p");
+    assert!(p != 0, "{found:?}");
+    assert_eq!(root_of(&found, "Step", "s"), 0);
+    assert_eq!(root_of(&found, "Step", "r"), 0);
+    assert_eq!(root_of(&found, "Step", "t"), p);
+
+    let (store, server, lines) = start(&folder);
+    assert_eq!(stays(&lines, "Step"), 1, "{lines:?}");
+    assert_eq!(not_copied(&store), [("Step".to_owned(), 2)]);
+    let ctx = server.ctx();
+    assert!(has::<Step>(&ctx.registry, "s") && has::<Step>(&ctx.registry, "t"));
+    // Removed, it is counted no more.
+    ctx.del(&step("s", "p", "again")).unwrap();
+    assert_eq!(not_copied(&store), [("Step".to_owned(), 1)]);
+    drop(ctx);
+    close(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// A row keeps its root: also after a restart, and also once it is removed.
+/// A row that names no parent is under the private root, and stays there
+/// when it names one later.
 #[test]
-fn a_change_to_a_parent_under_another_root_is_refused() {
+fn a_loose_row_that_gets_a_parent_later_stays_with_the_server() {
+    let folder = common::folder("kinds-loose");
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    ctx.set(&plan("p", "plan")).unwrap();
+    ctx.set(&sheet("loose", None)).unwrap();
+    ctx.set(&sheet("placed", Some("p"))).unwrap();
+    assert!(not_copied(&store).is_empty());
+    let ((), lines) = common::logged(|| ctx.set(&sheet("loose", Some("p"))).unwrap());
+    assert_eq!(stays(&lines, "Sheet"), 1, "{lines:?}");
+    assert_eq!(not_copied(&store), [("Sheet".to_owned(), 1)]);
+    // Loose again, nobody would get it by a root.
+    ctx.set(&sheet("loose", None)).unwrap();
+    assert!(not_copied(&store).is_empty());
+    ctx.set(&sheet("loose", Some("p"))).unwrap();
+    // A row under a root that names no parent any more stays under it.
+    ctx.set(&sheet("placed", None)).unwrap();
+    drop(ctx);
+    close(store, server);
+    let found = roots(&folder);
+    assert_eq!(root_of(&found, "Sheet", "loose"), 0);
+    assert_eq!(root_of(&found, "Sheet", "placed"), root_of(&found, "Plan", "p"));
+
+    let (store, server, _) = start(&folder);
+    assert_eq!(not_copied(&store), [("Sheet".to_owned(), 1)]);
+    close(store, server);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A row that names rows under two roots is under the private root. One
+/// whose rows are under one root is under that root, and stays there when it
+/// names a row under another one.
+#[test]
+fn a_row_between_two_roots_stays_with_the_server() {
+    let folder = common::folder("kinds-two-roots");
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    ctx.set(&plan("p", "plan")).unwrap();
+    ctx.set(&plan("q", "plan")).unwrap();
+    ctx.set(&bridge("across", "p", "q")).unwrap();
+    ctx.set(&bridge("within", "p", "p")).unwrap();
+    ctx.set(&bridge("across", "q", "p")).unwrap();
+    ctx.set(&bridge("within", "p", "q")).unwrap();
+    // Nobody is given the root of one plan and misses a row by it.
+    assert!(not_copied(&store).is_empty());
+    assert_eq!(store.status().failure, None);
+    drop(ctx);
+    close(store, server);
+    let found = roots(&folder);
+    assert_eq!(root_of(&found, "Bridge", "across"), 0);
+    assert_eq!(root_of(&found, "Bridge", "within"), root_of(&found, "Plan", "p"));
+
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    assert!(has::<Bridge>(&ctx.registry, "across") && has::<Bridge>(&ctx.registry, "within"));
+    drop(ctx);
+    close(store, server);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A row keeps its root: also when it names another parent, after a restart,
+/// and once it is removed. Nobody else holds the root, so no write is
+/// refused.
+#[test]
+fn a_row_whose_parent_changes_keeps_its_root() {
     let folder = common::folder("kinds-keeps-root");
     let (store, server, _) = start(&folder);
     let ctx = server.ctx();
     ctx.set(&plan("p", "plan")).unwrap();
     ctx.set(&plan("q", "plan")).unwrap();
     ctx.set(&step("s", "p", "step")).unwrap();
-    let persist = |store: &NodeStore, row: &Step, change| {
-        let event = myko::wire::MEvent::from_item(row, change, "h");
-        store.persister().persist(event)
-    };
-    let set = myko::wire::MEventType::SET;
-    let refused = persist(&store, &step("s", "q", "moved"), set).unwrap_err();
-    assert!(refused.message.contains("keeps its root"), "{refused}");
+    ctx.set(&step("s", "q", "moved")).unwrap();
     drop(ctx);
     close(store, server);
 
     let (store, server, _) = start(&folder);
-    let refused = persist(&store, &step("s", "q", "moved"), set).unwrap_err();
-    assert!(refused.message.contains("keeps its root"), "{refused}");
-    persist(&store, &step("s", "p", "step"), myko::wire::MEventType::DEL).unwrap();
-    let refused = persist(&store, &step("s", "q", "moved"), set).unwrap_err();
-    assert!(refused.message.contains("keeps its root"), "{refused}");
-    // Under the root it has, it can be made again.
-    persist(&store, &step("s", "p", "back"), set).unwrap();
-    persist(&store, &step("n", "q", "new"), set).unwrap();
+    let ctx = server.ctx();
+    assert!(has::<Step>(&ctx.registry, "s"));
+    ctx.set(&step("s", "nobody", "lost")).unwrap();
+    ctx.del(&step("s", "nobody", "lost")).unwrap();
+    ctx.set(&step("s", "q", "back")).unwrap();
+    ctx.set(&step("n", "q", "new")).unwrap();
+    assert!(not_copied(&store).is_empty());
+    assert_eq!(store.status().failure, None);
+    drop(ctx);
     close(store, server);
     let found = roots(&folder);
     assert_eq!(root_of(&found, "Step", "s"), root_of(&found, "Plan", "p"));
@@ -490,11 +625,11 @@ fn a_change_to_a_parent_under_another_root_is_refused() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// A journal from before the roots has rows of shared types under the
-/// private root. They stay there with what is written below them, and the
-/// start says so. A new row of a root type gets a root of its own.
+/// A journal from before the roots has every row under the private root.
+/// They stay there with what is written below them, and the store says so
+/// of the securable rows. A new row of a root type gets a root of its own.
 #[test]
-fn rows_of_shared_types_from_before_stay_under_the_private_root_and_are_counted() {
+fn rows_from_before_stay_under_the_private_root_and_are_counted() {
     let folder = common::folder("kinds-not-shared");
     let (store, server, _) = start(&folder);
     let owner = store.owner();
@@ -509,12 +644,12 @@ fn rows_of_shared_types_from_before_stay_under_the_private_root_and_are_counted(
     );
     assert_eq!(chains(&folder), 1);
 
-    let (store, server, _) = start(&folder);
+    let (store, server, lines) = start(&folder);
     assert_eq!(store.owner(), owner);
+    assert_eq!(stays(&lines, "Plan"), 1, "{lines:?}");
     let ctx = server.ctx();
     assert!(has::<Plan>(&ctx.registry, "p") && has::<Draft>(&ctx.registry, "d"));
-    let counted: Vec<_> = store.status().not_shared.into_iter().collect();
-    assert_eq!(counted, [(type_here("Plan").to_string(), 1)]);
+    assert_eq!(not_copied(&store), [("Plan".to_owned(), 1)]);
     ctx.set(&step("s", "p", "step")).unwrap();
     ctx.set(&plan("p", "again")).unwrap();
     ctx.set(&plan("q", "new")).unwrap();
@@ -530,14 +665,8 @@ fn rows_of_shared_types_from_before_stay_under_the_private_root_and_are_counted(
     assert_eq!(root_of(&found, "Step", "t"), q);
 
     let (store, server, _) = start(&folder);
-    let counted: Vec<_> = store.status().not_shared.into_iter().collect();
-    assert_eq!(
-        counted,
-        [
-            (type_here("Plan").to_string(), 1),
-            (type_here("Step").to_string(), 1)
-        ]
-    );
+    // The rows below such a row are not counted one by one.
+    assert_eq!(not_copied(&store), [("Plan".to_owned(), 1)]);
     close(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
 }

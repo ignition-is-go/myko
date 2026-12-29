@@ -12,12 +12,21 @@
 //! | This build has its type, under the name it has now or an earlier one. | [`Reason::NoType`] |
 //! | The type is shared. | [`Reason::NotShared`] |
 //! | It gives the row the id that it is written under. | [`Reason::OtherId`] |
-//! | The thing is of the root type that the type is under. | [`Reason::OtherThing`] |
-//! | The parent that it names is under the same root. | [`Reason::Parent`] |
+//! | The thing is of a root type that the type is under. | [`Reason::OtherThing`] |
+//! | A node of the root's owner wrote it, or a parent that it names is under the same root and none under another. | [`Reason::Parent`] |
 //! | Its root is the home of the row. | [`Reason::Elsewhere`] |
 //!
 //! Under the private root everything that this node wrote counts, and nothing
 //! else does. So what another node sends takes no part in a local row.
+//!
+//! # The parent line
+//!
+//! The owner of a root says where its rows are: a row keeps the root of its
+//! first write there, whatever it names later (see [`crate::places`]). So an
+//! entry of a node on the owner's list passes the line as it is. An entry
+//! that rests on a grant is held to it: a holder puts no row under a root
+//! that the row's parents are not under. A parent under the private root, or
+//! one that the node does not have, decides nothing.
 //!
 //! # The home of a row
 //!
@@ -47,9 +56,13 @@ use std::{
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use myko::item::{SharedAt, TypeKind, item_origin, root_type, type_kind};
+use myko::{
+    item::{TypeKind, item_origin, root_types, type_kind, ways},
+    relationship::Way,
+};
 use myko_entry::{
-    CONTROL, Content, Delivery, Edit, EntryId, Opened, Root, Scope, Subject, ThingId, TypeName,
+    ActsBy, CONTROL, Content, Delivery, Edit, EntryId, Opened, Root, Scope, Subject, ThingId,
+    TypeName,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::HeldChange;
@@ -88,13 +101,17 @@ impl Reason {
 /// A row, by the name that its type has now and its id.
 pub type RowKey = (Arc<str>, Arc<str>);
 
-/// What an entry says of its row's parent.
+/// What an entry says of the parents of its row, as far as the parent line
+/// asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Parent {
-    /// It does not name the field that leads to the parent.
-    Unsaid,
-    Named(Arc<str>),
-    /// It deletes the field, or sets it to no id.
+pub enum Parents {
+    /// Nothing is asked: a node of the root's owner wrote the entry, or it
+    /// sets no field that leads to a parent.
+    Unasked,
+    /// The parents that it names, each by its type and its id.
+    Named(Box<[RowKey]>),
+    /// It names none, and deletes a field that leads to one or sets it to no
+    /// id.
     Broken,
 }
 
@@ -117,7 +134,7 @@ pub struct Said {
     /// Whether it sets the field with the id to anything else than the id. The
     /// server would show it as the row with that id.
     pub names_another: bool,
-    pub parent: Parent,
+    pub parents: Parents,
 }
 
 /// What this build knows of a type that an entry names.
@@ -132,9 +149,10 @@ struct Known {
 
 #[derive(Clone, Copy)]
 struct SharedType {
-    root: &'static str,
-    /// The type of the parent, and the field that names it.
-    below: Option<(&'static str, &'static str)>,
+    /// The types of the root rows that a row of the type can be under.
+    roots: &'static [&'static str],
+    /// The fields that name a parent.
+    ways: &'static [Way],
 }
 
 struct Thing {
@@ -160,8 +178,7 @@ struct Candidate {
     named: u32,
     /// As an index into [`Counts::roots`].
     root: u32,
-    parent: Parent,
-    removes: bool,
+    parents: Parents,
     /// Whether it can be the one that decides the home of its row. The removal
     /// of a row that the store does not have is under the private root, and
     /// says nothing of where the row is.
@@ -222,6 +239,8 @@ pub struct Counts {
     roots: Vec<Root>,
     root_at: HashMap<Root, u32>,
     things: HashMap<ThingId, Thing>,
+    /// The things of this store's owner that a grant gives somebody else.
+    lent: HashSet<ThingId>,
     granted: HashMap<ThingId, Granted>,
     /// The packages of this build that have no level under a thing that
     /// another principal owns and this store may write under. Only the
@@ -264,23 +283,38 @@ fn known(ty: &TypeName) -> Option<Known> {
         moves::now(&ty.package, &ty.name)?.1.into()
     };
     let shared = match type_kind(&now) {
-        TypeKind::Shared(at) => root_type(&now).map(|root| SharedType {
-            root,
-            below: match at {
-                SharedAt::Root => None,
-                SharedAt::Below { parent, field, .. } => Some((parent, field)),
-            },
+        TypeKind::Shared(_) => Some(SharedType {
+            roots: root_types(&now),
+            ways: ways(&now),
         }),
         TypeKind::Local | TypeKind::Transient => None,
     };
     Some(Known { now, shared })
 }
 
-/// The id in the JSON of a field.
-fn parent_in(value: Option<&[u8]>) -> Parent {
-    value
-        .and_then(|value| serde_json::from_slice::<String>(value).ok())
-        .map_or(Parent::Broken, |id| Parent::Named(id.into()))
+/// What an entry says of the parents of its row. `sets` gives the JSON that
+/// the entry sets a field to: `None` when it does not name the field, and
+/// `Some(None)` when it deletes it.
+fn parents_in<'a>(ways: &[Way], sets: impl Fn(&str) -> Option<Option<&'a [u8]>>) -> Parents {
+    let mut named = Vec::new();
+    let mut is_broken = false;
+    for way in ways {
+        let Some(value) = sets(way.field) else {
+            continue;
+        };
+        let id = value.and_then(|value| serde_json::from_slice::<String>(value).ok());
+        match id {
+            Some(id) => named.push((Arc::from(way.parent), Arc::from(id))),
+            None => is_broken = true,
+        }
+    }
+    if !named.is_empty() {
+        Parents::Named(named.into())
+    } else if is_broken {
+        Parents::Broken
+    } else {
+        Parents::Unasked
+    }
 }
 
 impl Counts {
@@ -290,6 +324,7 @@ impl Counts {
             roots: vec![private],
             root_at: HashMap::from([(private, PRIVATE)]),
             things: HashMap::new(),
+            lent: HashSet::new(),
             granted: HashMap::new(),
             unopened: HashMap::new(),
             types: HashMap::new(),
@@ -348,6 +383,27 @@ impl Counts {
             Root::Principal(_) => *root == self.private,
             Root::Thing(id) => self.things.get(id).is_some_and(|thing| thing.is_ours),
         }
+    }
+
+    /// Notes whether a node that is not of this store's owner may hold
+    /// something of a thing of the owner now.
+    pub fn lend(&mut self, thing: ThingId, is_lent: bool) {
+        if is_lent {
+            self.lent.insert(thing);
+        } else {
+            self.lent.remove(&thing);
+        }
+    }
+
+    /// Whether a node that is not of this store's owner may hold something
+    /// of the thing, which the owner of this store owns.
+    pub fn is_lent(&self, thing: &ThingId) -> bool {
+        self.lent.contains(thing)
+    }
+
+    /// Whether the owner of this store owns the thing.
+    pub fn is_ours(&self, thing: &ThingId) -> bool {
+        self.things.get(thing).is_some_and(|thing| thing.is_ours)
     }
 
     /// Notes what the statements under a thing of another principal let this
@@ -414,24 +470,6 @@ impl Counts {
         self.rows.get(row)?.home.map(|(root, _)| root)
     }
 
-    /// The parent that the last change which names one names.
-    pub fn parent_of(&self, row: &RowKey) -> Option<Arc<str>> {
-        let mut last = self.rows.get(row)?.candidates.iter().rev();
-        last.find_map(|held| match &held.parent {
-            Parent::Named(id) if self.counts(held.at) => Some(Arc::clone(id)),
-            _ => None,
-        })
-    }
-
-    /// Whether the last change of the row that counts removed it.
-    pub fn is_removed(&self, row: &RowKey) -> bool {
-        self.rows.get(row).is_some_and(|row| {
-            let mut last = row.candidates.iter().rev();
-            last.find(|held| self.counts(held.at))
-                .is_some_and(|last| last.removes)
-        })
-    }
-
     /// Whether an entry of the row does not count. `name` is the one that the
     /// entries give its type.
     pub fn leaves_out(&self, package: &str, name: &str, id: &str) -> bool {
@@ -480,10 +518,13 @@ impl Counts {
             return Some(Reason::OtherId);
         }
         let ty = thing.and_then(|thing| thing.ty.as_deref());
-        if ty != Some(shared.root) {
+        if !ty.is_some_and(|ty| shared.roots.contains(&ty)) {
             return Some(Reason::OtherThing);
         }
-        (shared.below.is_some() && said.parent == Parent::Broken).then_some(Reason::Parent)
+        // A row with one field that leads to a parent has none without it. A
+        // row with several can still name one in a field that this entry
+        // does not set.
+        (shared.ways.len() == 1 && said.parents == Parents::Broken).then_some(Reason::Parent)
     }
 
     /// Whether an entry of this node under the private root needs no look: it
@@ -554,11 +595,11 @@ impl Counts {
             }
             return;
         }
-        if let (Parent::Named(id), Some((parent, _))) =
-            (&said.parent, known.and_then(|known| known.shared?.below))
-        {
-            let parent: RowKey = (parent.into(), Arc::clone(id));
-            self.below.entry(parent).or_default().insert(row.clone());
+        if let Parents::Named(named) = &said.parents {
+            for parent in named {
+                let below = self.below.entry(parent.clone()).or_default();
+                below.insert(row.clone());
+            }
         }
         let root = self.root(said.root);
         let candidate = Candidate {
@@ -566,13 +607,10 @@ impl Counts {
             entry: said.entry,
             named,
             root,
-            parent: said.parent,
-            // The removal under an earlier name follows the write under the new
-            // one.
-            removes: said.removes && said.ty.name == row.0,
+            parents: said.parents,
             settles: !(said.removes && root == PRIVATE),
         };
-        let passes = self.passes(&row, &candidate);
+        let passes = self.passes(&candidate);
         let settles = passes && candidate.settles;
         let held = self.rows.entry(row.clone()).or_default();
         held.put(candidate);
@@ -595,19 +633,25 @@ impl Counts {
         self.turn(said.at, said.entry, written, why, turned);
     }
 
-    /// Whether the parent that the entry names is under its root.
-    fn passes(&self, (ty, _): &RowKey, candidate: &Candidate) -> bool {
+    /// Whether the entry passes the parent line: a parent that it names is
+    /// under its root, and none is under another thing.
+    fn passes(&self, candidate: &Candidate) -> bool {
         // Under the private root the parent decides nothing.
         if candidate.root == PRIVATE {
             return true;
         }
-        let Parent::Named(id) = &candidate.parent else {
+        let Parents::Named(named) = &candidate.parents else {
             return true;
         };
-        let TypeKind::Shared(SharedAt::Below { parent, .. }) = type_kind(ty) else {
-            return true;
-        };
-        self.home_at(&(parent.into(), Arc::clone(id))) == Some(candidate.root)
+        let mut is_under = false;
+        for parent in named {
+            match self.home_at(parent) {
+                Some(root) if root == candidate.root => is_under = true,
+                Some(PRIVATE) | None => {}
+                Some(_) => return false,
+            }
+        }
+        is_under
     }
 
     /// Finds the home of a row again, and what counts of it. A row whose home
@@ -622,7 +666,7 @@ impl Counts {
             let passes: Vec<bool> = held
                 .candidates
                 .iter()
-                .map(|candidate| self.passes(&row, candidate))
+                .map(|candidate| self.passes(candidate))
                 .collect();
             let mut all = held.candidates.iter().zip(&passes);
             let home = all.find(|(candidate, passes)| **passes && candidate.settles);
@@ -699,7 +743,7 @@ impl Counts {
     /// One change that the node holds, as this module takes it.
     pub fn of_held(&mut self, change: &HeldChange<'_>, at: u64, is_own: bool) -> Said {
         let ty = change.ty();
-        let field = self.parent_field(ty);
+        let ways = self.asked_ways(ty, change.is_by_owner());
         Said {
             entry: change.entry(),
             at,
@@ -712,9 +756,7 @@ impl Counts {
                 .sets(ID)
                 .is_some_and(|value| is_other(value, change.subject())),
             id: id_of(change.subject()),
-            parent: field
-                .and_then(|field| change.sets(field))
-                .map_or(Parent::Unsaid, parent_in),
+            parents: parents_in(ways, |field| change.sets(field)),
         }
     }
 
@@ -731,7 +773,8 @@ impl Counts {
         let Ok(Opened::Content(Content::Change(change))) = entry.open() else {
             return None;
         };
-        let field = self.parent_field(&change.ty);
+        let by_owner = matches!(change.by, ActsBy::Designation(_));
+        let ways = self.asked_ways(&change.ty, by_owner);
         let sets = |field: &str| match &change.edit {
             Edit::Fields(edits) => edits
                 .edits()
@@ -740,7 +783,7 @@ impl Counts {
                 .map(|edit| edit.value.as_ref().map(myko_entry::Payload::as_bytes)),
             Edit::Remove(_) => None,
         };
-        let parent = field.and_then(sets).map_or(Parent::Unsaid, parent_in);
+        let parents = parents_in(ways, sets);
         let names_another = sets(ID).is_some_and(|value| is_other(value, &change.subject));
         Some(Said {
             entry: record.header().id(),
@@ -752,12 +795,19 @@ impl Counts {
             id: id_of(&change.subject),
             names_another,
             ty: change.ty,
-            parent,
+            parents,
         })
     }
 
-    fn parent_field(&mut self, ty: &TypeName) -> Option<&'static str> {
-        Some(self.known(ty)?.shared?.below?.1)
+    /// The fields of the type that the parent line reads from an entry. None
+    /// for an entry of a node of the root's owner, which passes the line as
+    /// it is.
+    fn asked_ways(&mut self, ty: &TypeName, by_owner: bool) -> &'static [Way] {
+        if by_owner {
+            return &[];
+        }
+        let shared = self.known(ty).and_then(|known| known.shared);
+        shared.map_or(&[], |shared| shared.ways)
     }
 }
 

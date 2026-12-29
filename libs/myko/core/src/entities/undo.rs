@@ -23,7 +23,7 @@ pub use range::*;
 
 /// An immutable log receipt. Removing its live row does not remove the receipt
 /// from history or make the original transaction eligible a second time.
-#[myko_item(local)]
+#[myko_item]
 pub struct TransactionUndo {
     pub transaction_id: Arc<str>,
     pub undo_transaction_id: Arc<str>,

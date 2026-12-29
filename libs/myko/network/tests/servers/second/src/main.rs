@@ -8,7 +8,7 @@ use two_servers_types::{ConnectProject, ConnectProjectId};
 use two_servers_rows as _;
 
 /// A row under the project that only this program knows.
-#[myko_item(shared(below = project_id))]
+#[myko_item]
 pub struct HouseLight {
     #[belongs_to(ConnectProject)]
     pub project_id: ConnectProjectId,

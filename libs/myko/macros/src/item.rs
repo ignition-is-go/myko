@@ -20,8 +20,8 @@ pub struct ItemArgs {
     pub reads: Vec<crate::stored::Reads>,
     /// The names its rows were under before.
     pub was: Vec<crate::stored::Was>,
-    /// Which rows leave the node.
-    pub kind: Option<crate::kind::Kind>,
+    /// Whether no store gets a row of the type.
+    pub transient: Option<crate::kind::Transient>,
 }
 
 impl Parse for ItemArgs {
@@ -37,18 +37,29 @@ impl Parse for ItemArgs {
                 }
                 continue;
             }
-            if crate::kind::Kind::is_named(&ident) {
-                let kind = crate::kind::Kind::parse(&ident, input)?;
-                if args.kind.replace(kind).is_some() {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "a type is of one kind: `shared(..)`, `local` or `transient`",
-                    ));
+            if let Some(transient) = crate::kind::Transient::named(&ident) {
+                if args.transient.replace(transient).is_some() {
+                    return Err(syn::Error::new(ident.span(), "`transient` is said once"));
                 }
                 if !input.is_empty() {
                     input.parse::<Token![,]>()?;
                 }
                 continue;
+            }
+            if ident == "shared" {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "`shared(..)` is gone. A type whose rows are roots says `securable`, and a \
+                     type below it says nothing: its `#[belongs_to(..)]` leads there. A field \
+                     that names the parent with no relation says `#[securable_via(Parent)]`",
+                ));
+            }
+            if ident == "local" {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "`local` is gone. A type says nothing of where its rows go: they stay with \
+                     the server unless a field leads to a securable row",
+                ));
             }
             if ident == "undoable" {
                 args.undoable = if input.peek(Token![=]) {
@@ -682,9 +693,9 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<Pr
     let id_type_ident = format_ident!("{}Id", name_str);
     let ctx = DeriveCtx::new();
     let krate = &ctx.krate;
-    let kind = args.kind.as_ref().map_or_else(
+    let kind = args.transient.as_ref().map_or_else(
         || Ok(crate::kind::Stated::default()),
-        |kind| kind.expand(&input_struct, &relationships, args.undoable, krate),
+        |transient| transient.expand(&input_struct, &relationships, args.undoable, krate),
     )?;
     let serde_path = &ctx.serde_path;
     let ingest_registration = args.ingest_buffer_ms.map(|window_ms| quote! {
@@ -889,7 +900,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
     } = input;
     let krate = &ctx.krate;
     let crate::kind::Stated {
-        shared_root,
+        constant: kind_constant,
         registration: kind_registration,
     } = kind;
     let id_type = generate_id_type(&name, &id_type_ident, &ctx);
@@ -933,7 +944,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
 
         impl #krate::item::Eventable for #name {
             const ENTITY_NAME_STATIC: &'static str = #name_str;
-            #shared_root
+            #kind_constant
         }
         impl #krate::prelude::AnyItem for #name {
             fn as_any(&self) -> &dyn std::any::Any { self }

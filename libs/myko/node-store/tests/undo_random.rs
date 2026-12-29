@@ -85,7 +85,7 @@ mod plain {
 mod shared {
     use myko::prelude::*;
 
-    #[myko_item(shared(root), undoable)]
+    #[myko_item(securable, undoable)]
     pub struct SharedRow {
         pub name: String,
         pub x: Option<i64>,

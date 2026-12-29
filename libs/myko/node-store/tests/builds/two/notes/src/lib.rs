@@ -71,7 +71,7 @@ pub mod tag {
 pub mod sheet {
     use super::*;
 
-    #[myko_item(shared(root), undoable)]
+    #[myko_item(securable, undoable)]
     pub struct Sheet {
         pub body: String,
     }

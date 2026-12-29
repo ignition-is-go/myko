@@ -221,10 +221,6 @@ pub struct EndpointValue {
 pub trait EndpointSpec: Send + Sync + 'static {
     type Value: Clone + Debug + Serialize + DeserializeOwned + Send + Sync + 'static;
 
-    /// The root type that the items at this end are under. `None` when they can
-    /// be of several types, which a program checks when it starts.
-    const SHARED_ROOT: Option<Option<&'static str>> = None;
-
     fn requirement() -> EndpointRequirement;
     #[must_use]
     fn qualifier_type() -> Option<&'static str> {
@@ -250,8 +246,6 @@ where
     T::Id: Clone + Debug + Serialize + DeserializeOwned + Send + Sync + Into<Arc<str>> + 'static,
 {
     type Value = T::Id;
-
-    const SHARED_ROOT: Option<Option<&'static str>> = Some(T::SHARED_ROOT);
 
     fn requirement() -> EndpointRequirement {
         EndpointRequirement::Concrete(T::ENTITY_NAME_STATIC)
@@ -364,8 +358,6 @@ where
     Q: EndpointQualifier,
 {
     type Value = QualifiedAddress<T::Id, Q>;
-
-    const SHARED_ROOT: Option<Option<&'static str>> = Some(T::SHARED_ROOT);
 
     fn requirement() -> EndpointRequirement {
         EndpointRequirement::Concrete(T::ENTITY_NAME_STATIC)

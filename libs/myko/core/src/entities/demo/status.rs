@@ -2,7 +2,7 @@ use super::task::GetDemoTasks;
 use crate::prelude::*;
 
 /// Consumer-presented status metadata used by client integration demos.
-#[myko_item(local)]
+#[myko_item]
 #[derive(Eq)]
 pub struct DemoStatus {
     pub name: String,

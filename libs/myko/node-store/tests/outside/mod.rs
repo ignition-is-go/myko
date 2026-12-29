@@ -43,7 +43,7 @@ use crate::common::{
 pub mod plan {
     use myko::prelude::*;
 
-    #[myko_item(shared(root), undoable)]
+    #[myko_item(securable, undoable)]
     pub struct Plan {
         pub name: String,
     }
@@ -53,7 +53,7 @@ pub mod step {
     use super::plan::{Plan, PlanId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = plan_id), undoable)]
+    #[myko_item(undoable)]
     pub struct Step {
         #[belongs_to(Plan)]
         pub plan_id: PlanId,
@@ -65,7 +65,7 @@ pub mod part {
     use super::step::{Step, StepId};
     use myko::prelude::*;
 
-    #[myko_item(shared(below = step_id), undoable)]
+    #[myko_item(undoable)]
     pub struct Part {
         #[belongs_to(Step)]
         pub step_id: StepId,
@@ -77,7 +77,7 @@ pub mod part {
 pub mod board {
     use myko::prelude::*;
 
-    #[myko_item(shared(root), undoable)]
+    #[myko_item(securable, undoable)]
     pub struct Board {
         pub name: String,
     }
@@ -86,7 +86,7 @@ pub mod board {
 pub mod draft {
     use myko::prelude::*;
 
-    #[myko_item(local, undoable)]
+    #[myko_item(undoable)]
     pub struct Draft {
         pub name: String,
     }

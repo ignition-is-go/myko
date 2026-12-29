@@ -1,23 +1,24 @@
 //! Under which root a write goes.
 //!
-//! A store keeps private rows under the root of its owner. A row of a shared
-//! type sits under the root that it belongs to: a row of a `shared(root)` type
-//! under a root of its own, and a row of a `shared(below = field)` type under
-//! the root of the row that the field names.
+//! A store keeps private rows under the root of its owner. A row of a type
+//! that the securable tree leads to a root type for (see
+//! [`myko::item::kind`](mod@myko::item::kind)) sits under the root of the
+//! securable row that its fields lead to. That is found once, when the
+//! owner first writes the row, from the row as it is then. No write is
+//! refused for where its row would go.
 //!
 //! | A write of | Goes |
 //! | --- | --- |
-//! | a local type, or one that says nothing | under the private root |
-//! | a new row of a root type | under a new root, which the store founds for it |
-//! | a row below a parent | under the root of the parent |
-//! | a new row whose field for the parent can be empty, and is | under the private root |
-//! | a row that has a root, whose field for the parent is empty now | nowhere: it is refused |
-//! | a row that has a root | under that root |
-//! | a row below a parent that the store does not have | nowhere: it is refused |
-//! | a new row below a parent that was removed | nowhere: it is refused |
-//! | a row that has a root, to a parent under another root | nowhere: it is refused |
-//! | a row that goes with one under another root | nowhere: it is refused |
+//! | a type that leads to no root type | under the private root |
+//! | a new row whose parents are under one root | under that root |
+//! | a new row of a root type that names no parent under a root | under a new root, which the store founds for it |
+//! | another new row that names no parent, one that the store does not have, or parents under different roots | under the private root |
+//! | a row that has a root | under that root, whatever it names now |
+//! | a row under a root that a node of another principal holds, whose parents are not under that root any more | nowhere: it is refused |
 //! | a row under a root that another principal owns | under that root when a grant lets this node write the type there, and else nowhere: it is refused |
+//!
+//! A parent under the private root decides nothing, so a row with one parent
+//! there and one under a root goes under that root.
 //!
 //! A row keeps its root for good, also when it is removed. A write is refused
 //! before it has a place in the queue, so one that was taken is not refused
@@ -29,27 +30,26 @@
 //! that have a place in the queue and no entry yet are here, until they have
 //! one.
 //!
-//! # Rows that go together
+//! # Rows that stay behind
 //!
-//! A relation can remove one row with another, see [`myko::item::goes_with`].
-//! Both are under one root then, because a node that holds a root holds all
-//! of it. A row can name one that is not there yet. That one has to come under
-//! the same root.
+//! A row that was written before its parent, or with none, is under the
+//! private root and stays there. When its parents are under one root later,
+//! whoever is given that root does not get the row. [`Places::behind`] counts
+//! such rows by type, as each write and the start find them, and the first
+//! one of a type is logged.
 //!
 //! # Rows from before
 //!
-//! A journal from before this has every row under the private root, also of
-//! types that are shared now. Those rows stay where they are, and a row below
-//! one of them goes under the private root with it. A start says how many
-//! there are.
+//! A journal from before this has every row under the private root. Those
+//! rows stay where they are, and are counted the same way.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
 use myko::{
-    item::{SharedAt, TypeKind, goes_with, goes_with_others, item_origin, type_kind},
+    item::{AnyItem, SharedAt, TypeKind, item_origin, lookup_item_registration, type_kind, ways},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{Root, ThingId};
@@ -80,11 +80,48 @@ impl From<Root> for Under {
 #[derive(Debug, Clone)]
 struct Waits {
     under: Under,
-    removed: bool,
-    parent: Option<Arc<str>>,
     /// The place of the last of them.
     last: u64,
 }
+
+/// Where the parents that a row names are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Led {
+    /// It names none, or only parents under the private root.
+    Nowhere,
+    /// It names none under a root, and one that the store does not have.
+    Missing,
+    /// Every parent that is under a root is under this one.
+    To(Under),
+    /// They are under different roots.
+    Apart,
+}
+
+impl Led {
+    fn and(self, under: Under) -> Self {
+        match self {
+            Self::Nowhere | Self::Missing => Self::To(under),
+            Self::To(held) if held == under => self,
+            Self::To(_) | Self::Apart => Self::Apart,
+        }
+    }
+
+    /// Whether a row under the private root with these parents is one that
+    /// whoever is given the root of a securable row does not get: it is such
+    /// a row itself, or its parents are under the root of one.
+    fn stays_behind(self, ty: &str) -> bool {
+        matches!(self, Self::To(_)) || type_kind(ty) == TypeKind::Shared(SharedAt::Root)
+    }
+}
+
+/// Why the rows that [`Places::not_copied`] counts stay with this server, for
+/// a person.
+pub const NOT_COPIED: &str = "These rows are securable rows, or name a parent under the root of \
+                              one, and they are under the root of this server all the same. A \
+                              build from before servers shared rows wrote them, or they were \
+                              written before their parent or without it. A row keeps the root of \
+                              its first write. So a server that is given access to the securable \
+                              row does not get them, nor the rows below them";
 
 /// The rows of shared types that writes in the queue change.
 #[derive(Default)]
@@ -95,11 +132,9 @@ pub struct Places {
     /// The roots that were new and are founded.
     founded: HashMap<u64, ThingId>,
     next: u64,
-    /// Each row that is not here and that others go with, with those and their
-    /// root.
-    awaited: HashMap<RowKey, HashMap<RowKey, Under>>,
-    /// The same the other way around.
-    awaits: HashMap<RowKey, Vec<RowKey>>,
+    /// The rows under the private root whose parents are under one root now,
+    /// by their type, as the writes and the start found them.
+    behind: BTreeMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
 /// Where the events of one batch go. Nothing is noted of it yet.
@@ -107,9 +142,9 @@ pub struct Placement {
     /// The root of each event, in their order.
     pub under: Vec<Under>,
     rows: HashMap<RowKey, Waits>,
-    /// The rows of the batch that go with others, and those of the others
-    /// that are not here.
-    names: Vec<(RowKey, Under, Vec<RowKey>)>,
+    /// Each row of the batch under the private root, and whether its parents
+    /// are under one root now.
+    behind: Vec<(RowKey, bool)>,
     next: u64,
 }
 
@@ -121,6 +156,7 @@ struct Looks<'a> {
     /// Every event of each row of a shared type, by its index.
     of_row: HashMap<RowKey, Vec<usize>>,
     rows: HashMap<RowKey, Waits>,
+    behind: Vec<(RowKey, bool)>,
     next: u64,
 }
 
@@ -154,15 +190,47 @@ impl Places {
         self.waiting.contains_key(row)
     }
 
-    /// Notes the rows that a stored row goes with and that are not here.
-    pub fn awaits(&mut self, counts: &Counts, row: RowKey, value: &Value) {
-        let Some(under) = counts.home(&row).map(Under::from) else {
+    /// Notes a stored row under the private root whose parents are under
+    /// one root. The start asks it of every row that it loads.
+    pub fn loaded(&mut self, counts: &Counts, row: RowKey, value: &Value) {
+        if counts.home(&row).map(Under::from) != Some(Under::Private) {
             return;
-        };
-        let names = goes_with(&row.0, value).into_iter();
-        let names = names.map(|named| (named.entity_type, named.id));
-        let missing: Vec<RowKey> = names.filter(|named| counts.home(named).is_none()).collect();
-        self.name(row, under, missing);
+        }
+        let home = |parent: &RowKey| counts.home(parent).map(Under::from);
+        let is_behind = led(&row.0, value, home).stays_behind(&row.0);
+        self.stays_behind(row, is_behind);
+    }
+
+    /// How many rows are under the private root though they are securable
+    /// rows or their parents are under the root of one, by type.
+    pub fn not_copied(&self) -> BTreeMap<String, u64> {
+        let counted = self.behind.iter().map(|(ty, rows)| {
+            let rows = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            (ty.to_string(), rows)
+        });
+        counted.collect()
+    }
+
+    fn stays_behind(&mut self, (ty, id): RowKey, is_behind: bool) {
+        if !is_behind {
+            if let Some(rows) = self.behind.get_mut(&ty) {
+                rows.remove(&id);
+                if rows.is_empty() {
+                    self.behind.remove(&ty);
+                }
+            }
+            return;
+        }
+        let rows = self.behind.entry(Arc::clone(&ty)).or_default();
+        if rows.is_empty() {
+            tracing::warn!(
+                r#type = %ty,
+                first = %id,
+                "rows of this type stay with this server. {NOT_COPIED}. The health of the \
+                 network counts them by type, and this is logged once for each type"
+            );
+        }
+        rows.insert(id);
     }
 
     /// Where a row is, as the queue and the journal have it.
@@ -179,33 +247,12 @@ impl Places {
         matches!(under, Under::Thing(thing) if !counts.writes(&Root::Thing(thing), ty))
     }
 
-    fn name(&mut self, row: RowKey, under: Under, missing: Vec<RowKey>) {
-        self.forget_names(&row);
-        for named in &missing {
-            let by = self.awaited.entry(named.clone()).or_default();
-            by.insert(row.clone(), under);
-        }
-        if !missing.is_empty() {
-            self.awaits.insert(row, missing);
-        }
-    }
-
-    fn forget_names(&mut self, row: &RowKey) {
-        for named in self.awaits.remove(row).into_iter().flatten() {
-            if let Some(by) = self.awaited.get_mut(&named) {
-                by.remove(row);
-                if by.is_empty() {
-                    self.awaited.remove(&named);
-                }
-            }
-        }
-    }
-
     /// The root that each of `events` goes under. All of them have one, or
     /// this is an error.
     ///
-    /// A batch can name a parent after its child, so it is looked through
-    /// until nothing more finds its parent.
+    /// A batch can name a parent after its child, so a row waits for a parent
+    /// that the batch writes. What still waits when nothing more is placed
+    /// goes as a row whose parent the store does not have.
     ///
     /// # Errors
     ///
@@ -217,6 +264,7 @@ impl Places {
             events,
             of_row: HashMap::new(),
             rows: HashMap::new(),
+            behind: Vec::new(),
             next: self.next,
         };
         for (at, event) in events.iter().enumerate() {
@@ -225,11 +273,10 @@ impl Places {
             }
         }
         let under = looks.place()?;
-        let names = looks.names(&under)?;
         Ok(Placement {
             under,
             rows: looks.rows,
-            names,
+            behind: looks.behind,
             next: looks.next,
         })
     }
@@ -237,20 +284,16 @@ impl Places {
     /// Notes what [`Self::look`] found, for a batch that is queued at `place`.
     pub fn take(&mut self, placement: Placement, place: u64) {
         let Placement {
-            rows, names, next, ..
+            rows, behind, next, ..
         } = placement;
         self.next = next;
         for (row, mut waits) in rows {
             waits.last = place;
-            self.awaited.remove(&row);
-            if waits.removed {
-                self.forget_names(&row);
-            }
             self.order.push_back((place, row.clone()));
             self.waiting.insert(row, waits);
         }
-        for (row, under, missing) in names {
-            self.name(row, under, missing);
+        for (row, is_behind) in behind {
+            self.stays_behind(row, is_behind);
         }
     }
 }
@@ -260,6 +303,8 @@ impl Looks<'_> {
         let events = self.events;
         let mut placed: Vec<Option<Under>> = vec![None; events.len()];
         let mut refused: BTreeMap<usize, String> = BTreeMap::new();
+        // Whether a row waits for a parent that the batch writes.
+        let mut patient = true;
         loop {
             let mut moved = false;
             refused.clear();
@@ -267,7 +312,7 @@ impl Looks<'_> {
                 if place.is_some() {
                     continue;
                 }
-                match self.one(at, event) {
+                match self.one(event, patient) {
                     Ok(under) => {
                         *place = Some(under);
                         moved = true;
@@ -279,6 +324,11 @@ impl Looks<'_> {
             }
             if refused.is_empty() {
                 return Ok(placed.into_iter().flatten().collect());
+            }
+            if !moved && std::mem::take(&mut patient) {
+                // Rows that name each other, or a parent that has no place
+                // itself. They go as rows whose parent the store lacks.
+                continue;
             }
             if !moved && let Some(first) = refused.pop_first() {
                 return Err(first);
@@ -294,32 +344,59 @@ impl Looks<'_> {
         )
     }
 
-    /// Whether the event at `at` finds the row removed, or not there.
-    fn is_gone(&self, row: &RowKey, at: usize) -> bool {
-        let in_batch = self.of_row.get(row).into_iter().flatten();
-        let before = in_batch.take_while(|index| **index < at).last();
-        if let Some(event) = before.and_then(|index| self.events.get(*index)) {
-            return event.change_type == MEventType::DEL;
-        }
-        self.places.waiting.get(row).map_or_else(
-            || self.counts.home(row).is_none() || self.counts.is_removed(row),
-            |waits| waits.removed,
-        )
-    }
-
-    /// Whether the batch writes the row after `at`.
-    fn comes_later(&self, row: &RowKey, at: usize) -> bool {
+    /// Whether the batch writes the row.
+    fn comes(&self, row: &RowKey) -> bool {
         let mut in_batch = self.of_row.get(row).into_iter().flatten();
         in_batch.any(|index| {
             let event = self.events.get(*index);
-            *index > at && event.is_some_and(|event| event.change_type == MEventType::SET)
+            event.is_some_and(|event| event.change_type == MEventType::SET)
         })
     }
 
-    fn parent_of(&self, row: &RowKey) -> Option<Arc<str>> {
-        let noted = self.rows.get(row).or_else(|| self.places.waiting.get(row));
-        let parent = noted.and_then(|noted| noted.parent.clone());
-        parent.or_else(|| self.counts.parent_of(row))
+    /// Where the parents are that the row of `event` names. With `patient`,
+    /// a parent that the batch writes and that has no root yet is waited for.
+    fn led(&self, ty: &str, event: &MEvent, patient: bool) -> Result<Led, String> {
+        let mut awaited = None;
+        let led = led(ty, &event.item, |parent| {
+            let home = self.home(parent);
+            if home.is_none() && patient && self.comes(parent) {
+                awaited = Some(parent.clone());
+            }
+            home
+        });
+        match awaited {
+            Some((parent, id)) => Err(format!("waits for {parent} {id} of the same batch")),
+            None => Ok(led),
+        }
+    }
+
+    /// Refuses a write after which a node of another principal would go on
+    /// reading a row that its parents no longer put under the root.
+    fn or_read_on(&self, (ty, id): &RowKey, held: Under, led: Led) -> Result<(), String> {
+        let Under::Thing(thing) = held else {
+            return Ok(());
+        };
+        // A row of a root type is the root itself.
+        if led == Led::To(held) || type_kind(ty) == TypeKind::Shared(SharedAt::Root) {
+            return Ok(());
+        }
+        let is_ours = self.counts.is_ours(&thing);
+        if is_ours && !self.counts.is_lent(&thing) {
+            return Ok(());
+        }
+        let now = match led {
+            // A node that holds a part of a root can lack the parent.
+            Led::Missing if !is_ours => return Ok(()),
+            Led::Missing => "names a row that this server does not have",
+            Led::Nowhere => "names no row under that root any more",
+            Led::To(_) | Led::Apart => "names a row under another root now",
+        };
+        Err(format!(
+            "{ty} {id} was first written under the root of a row that a server of another \
+             principal has access to, and it {now}. A row keeps the root of its first write, so \
+             that server would go on reading this row. Remove the row and write a new one, or \
+             take the access to that root away first"
+        ))
     }
 
     fn is_closed(&self, under: Under, ty: &str) -> bool {
@@ -344,18 +421,20 @@ impl Looks<'_> {
         ))
     }
 
-    fn note(&mut self, row: RowKey, under: Under, event: &MEvent, parent: Option<Arc<str>>) {
-        let waits = Waits {
-            under,
-            removed: event.change_type == MEventType::DEL,
-            parent,
-            last: 0,
-        };
+    /// Notes where the row of `event` goes. `is_behind` says of a row under
+    /// the private root that its parents are under one root now.
+    fn note(&mut self, row: RowKey, under: Under, event: &MEvent, is_behind: bool) {
+        let removed = event.change_type == MEventType::DEL;
+        if under == Under::Private {
+            self.behind.push((row.clone(), is_behind && !removed));
+        }
+        let waits = Waits { under, last: 0 };
         self.rows.insert(row, waits);
     }
 
-    /// The root for one event.
-    fn one(&mut self, at: usize, event: &MEvent) -> Result<Under, String> {
+    /// The root for one event. With `patient`, its row waits for a parent
+    /// that the batch writes and that has no root yet.
+    fn one(&mut self, event: &MEvent, patient: bool) -> Result<Under, String> {
         // One without an id is refused for that.
         let Some(row) = shared_row(event) else {
             return Ok(Under::Private);
@@ -380,129 +459,66 @@ impl Looks<'_> {
             let Some(held) = held else {
                 return Ok(Under::Private);
             };
-            let parent = self.parent_of(&row);
-            self.note(row, held, event, parent);
+            self.note(row, held, event, false);
             return Ok(held);
         }
-        let SharedAt::Below {
-            parent,
-            field,
-            optional,
-        } = kind
-        else {
-            let under = held.unwrap_or(Under::New(self.next));
-            if under == Under::New(self.next) {
+        let led = self.led(ty, event, patient)?;
+        if let Some(held) = held {
+            // A row keeps the root of its first write.
+            self.or_read_on(&row, held, led)?;
+            let is_behind = led.stays_behind(ty);
+            self.note(row, held, event, is_behind);
+            return Ok(held);
+        }
+        let under = match (led, kind) {
+            (Led::To(under), _) => under,
+            (Led::Nowhere | Led::Missing | Led::Apart, SharedAt::Root) => {
+                let new = Under::New(self.next);
                 self.next = self.next.saturating_add(1);
+                new
             }
-            self.note(row, under, event, None);
-            return Ok(under);
+            (Led::Nowhere | Led::Missing | Led::Apart, SharedAt::Below) => Under::Private,
         };
-        let Some(parent_id) = event.item.get(field).and_then(Value::as_str) else {
-            if !optional {
-                return Err(format!(
-                    "{ty} {id} is shared below a {parent}, and names none in `{field}`"
-                ));
-            }
-            // A row with no parent is under no root that is shared.
-            if held.is_some_and(|held| held != Under::Private) {
-                return Err(format!(
-                    "{ty} {id} names no {parent} in `{field}` any more, and so would move from \
-                     the root of its {parent} to this server's own. A row keeps its root. Remove \
-                     the row and write a new one"
-                ));
-            }
-            self.note(row, Under::Private, event, None);
-            return Ok(Under::Private);
-        };
-        let above_row: RowKey = (parent.into(), parent_id.into());
-        let Some(above) = self.home(&above_row) else {
+        if self.is_closed(under, ty) {
             return Err(format!(
-                "{ty} {id} is shared below {parent} {parent_id}, and the store has no such row. \
-                 A row is under the root of its parent, so the parent is written first"
-            ));
-        };
-        if self.is_closed(above, ty) {
-            return Err(format!(
-                "{ty} {id} would be under the root of {parent} {parent_id}, which another \
+                "{ty} {id} would be under the root of the row that it names, which another \
                  principal owns, and this store does not write under it. A grant to write {ty} \
                  there would let it"
             ));
         }
-        self.or_unopened(above, ty, id)?;
-        if held.is_some_and(|held| held != above) {
-            return Err(format!(
-                "{ty} {id} would move to {parent} {parent_id}, which is under another root. A \
-                 row keeps its root, and whoever reads the old root would go on reading the \
-                 row. Remove the row and write a new one"
-            ));
-        }
-        // NOTE(ts): a removal takes the rows below along one after the other,
-        // and can change one of them before it comes to it. So a row that is
-        // there already can be written.
-        let stays = !self.is_gone(&row, at)
-            && self
-                .parent_of(&row)
-                .is_none_or(|before| *before == *parent_id);
-        if !stays && self.is_gone(&above_row, at) && !self.comes_later(&above_row, at) {
-            return Err(format!(
-                "{ty} {id} would be below {parent} {parent_id}, which was removed"
-            ));
-        }
-        self.note(row, above, event, Some(parent_id.into()));
-        Ok(above)
+        self.or_unopened(under, ty, id)?;
+        self.note(row, under, event, false);
+        Ok(under)
     }
+}
 
-    /// Checks that each row is under one root with those that it goes with.
-    #[allow(clippy::type_complexity, reason = "the names of a placement, once")]
-    fn names(&self, under: &[Under]) -> Result<Vec<(RowKey, Under, Vec<RowKey>)>, (usize, String)> {
-        let mut names = Vec::new();
-        for (at, (event, under)) in self.events.iter().zip(under).enumerate() {
-            if event.change_type == MEventType::DEL {
-                continue;
-            }
-            let Some(row) = shared_row(event) else {
-                continue;
-            };
-            let (ty, id) = &row;
-            let awaited = self.places.awaited.get(&row).into_iter().flatten();
-            for ((by, by_id), root) in awaited {
-                if self.places.known(*root) != *under
-                    && !self.rows.contains_key(&(by.clone(), by_id.clone()))
-                {
-                    return Err((
-                        at,
-                        format!(
-                            "{by} {by_id} goes with {ty} {id}, and is under another root. Rows \
-                             that are removed together are under one root"
-                        ),
-                    ));
-                }
-            }
-            if !goes_with_others(ty) {
-                continue;
-            }
-            let mut missing = Vec::new();
-            for named in goes_with(ty, &event.item) {
-                let row_named: RowKey = (named.entity_type, named.id);
-                match self.home(&row_named) {
-                    None => missing.push(row_named),
-                    Some(root) if root != *under => {
-                        return Err((
-                            at,
-                            format!(
-                                "{ty} {id} goes with {} {}, which is under another root. Rows \
-                                 that are removed together are under one root",
-                                row_named.0, row_named.1
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-            names.push((row, *under, missing));
-        }
-        Ok(names)
+/// Where the parents are that a row of the type `ty` names, read from the
+/// row with the fields that the securable tree has for the type. `home`
+/// gives the root of a row, and `None` for one that has none.
+fn led(ty: &str, row: &Value, mut home: impl FnMut(&RowKey) -> Option<Under>) -> Led {
+    let ways = ways(ty);
+    if ways.is_empty() {
+        return Led::Nowhere;
     }
+    let read = lookup_item_registration(ty).and_then(|item| (item.parse)(row.clone()).ok());
+    let Some(read) = read else {
+        return Led::Nowhere;
+    };
+    let read: &dyn AnyItem = &*read;
+    let mut led = Led::Nowhere;
+    for way in ways {
+        let Some(id) = (way.fk)(read.as_any()) else {
+            continue;
+        };
+        led = match (home(&(way.parent.into(), id)), led) {
+            // A parent under the private root decides nothing.
+            (Some(Under::Private), led) => led,
+            (None, Led::Nowhere) => Led::Missing,
+            (None, led) => led,
+            (Some(under), led) => led.and(under),
+        };
+    }
+    led
 }
 
 /// The row of an event, when its type is shared and it has an id.

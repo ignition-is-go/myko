@@ -6,7 +6,7 @@ mod note {
     use two_servers_types::{ConnectProject, ConnectProjectId};
 
     /// A row under a project that both programs know.
-    #[myko_item(shared(below = project_id))]
+    #[myko_item]
     pub struct ConnectNote {
         #[belongs_to(ConnectProject)]
         pub project_id: ConnectProjectId,
@@ -16,12 +16,13 @@ mod note {
 
 mod file {
     use myko::prelude::*;
-    use two_servers_types::ConnectProjectId;
+    use two_servers_types::{ConnectProject, ConnectProjectId};
 
     /// A row that can sit below a project and is not removed with it. One
     /// that names no project stays at the server that made it.
-    #[myko_item(shared(below = project_id))]
+    #[myko_item]
     pub struct ConnectFile {
+        #[securable_via(ConnectProject)]
         pub project_id: Option<ConnectProjectId>,
         pub name: String,
     }
@@ -31,7 +32,7 @@ mod secret {
     use myko::prelude::*;
 
     /// A row that never leaves the server.
-    #[myko_item(local)]
+    #[myko_item]
     pub struct ConnectSecret {
         pub text: String,
     }

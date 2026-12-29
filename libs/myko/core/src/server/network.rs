@@ -91,6 +91,21 @@ pub struct NetworkHealth {
     pub address: Option<String>,
     pub peers: Vec<PeerHealth>,
     pub roots: Vec<RootHealth>,
+    /// The rows that no server of another principal gets, though they are
+    /// securable rows or name a parent under the root of one. One for each
+    /// type that has such rows.
+    pub not_copied: Vec<NotCopied>,
+}
+
+/// Rows of one type that stay with this server, see
+/// [`NetworkHealth::not_copied`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotCopied {
+    pub item_type: String,
+    pub rows: u64,
+    /// Why they stay, in words for a person.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
