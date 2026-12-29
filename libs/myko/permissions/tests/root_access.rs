@@ -1,6 +1,8 @@
 //! Access to a root is given and taken by whoever may administer permissions.
 //! A grant of a root opens every type below it, so the right to write the row
-//! that is the root is not enough.
+//! that is the root is not enough. The commands ask that themselves, so a
+//! command of the application that runs one of them is answered by the right
+//! of its caller.
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
@@ -11,7 +13,7 @@ use std::{
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use myko::{
     command::{CommandContext, CommandError, CommandHandler},
-    core::capability::EventPublishing,
+    core::capability::{CommandSending, EventPublishing},
     server::{Joined, NetworkHealth, RootAccess, RootAccessKind},
     wire::{MykoMessage, command::WrappedCommand},
 };
@@ -20,8 +22,8 @@ use myko_auth::{
     MykoAuthProvider, Principal, PrincipalKind,
 };
 use myko_permissions::{
-    CredentialScopeMode, MemoryPermissionStorage, OperatorPrincipal, PermissionPrincipalKind,
-    Permissions, bootstrap,
+    CredentialScopeMode, GiveRootAccess, MemoryPermissionStorage, OperatorPrincipal,
+    PermissionPrincipalKind, Permissions, RemoveRootAccess, bootstrap,
 };
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
 use serde_json::{Value, json};
@@ -60,6 +62,36 @@ impl CommandHandler for RenameRootAccessProject {
             id: self.id,
             name: self.name,
         })
+    }
+}
+
+/// A command of the application whose handler runs the stock one.
+#[myko::myko_command]
+pub struct ShareRootAccessProject {
+    pub id: String,
+    pub node: String,
+    pub take: bool,
+}
+impl CommandHandler for ShareRootAccessProject {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let root_type = "RootAccessProject".to_owned();
+        if self.take {
+            ctx.execute_command(RemoveRootAccess {
+                root_type,
+                root_id: self.id,
+                to: self.node,
+                item_type: None,
+            })?;
+        } else {
+            ctx.execute_command(GiveRootAccess {
+                root_type,
+                root_id: self.id,
+                to: self.node,
+                write: true,
+                item_type: None,
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -293,16 +325,9 @@ async fn an_administrator_gives_and_takes_access() -> TestResult {
     let mut admin = connect(&f, Some("admin")).await?;
     command(&mut admin, "GiveRootAccess", give()).await??;
     command(&mut admin, "RemoveRootAccess", take()).await??;
-    let change = |access| RootAccess {
-        root_type: "RootAccessProject".into(),
-        root_id: "p1".into(),
-        to: NODE.into(),
-        access,
-        item_type: None,
-    };
     assert_eq!(
         f.network.changes(),
-        [change(Some(RootAccessKind::Write)), change(None)]
+        [changed(Some(RootAccessKind::Write)), changed(None)]
     );
     Ok(())
 }
@@ -320,5 +345,111 @@ async fn nobody_who_is_not_signed_in_gives_or_takes_access() -> TestResult {
         assert!(refused.is_err(), "{refused:?}");
     }
     assert_eq!(f.network.changes(), Vec::new());
+    Ok(())
+}
+
+fn share(take: bool) -> Value {
+    json!({ "id": "p1", "node": NODE, "take": take })
+}
+
+fn changed(access: Option<RootAccessKind>) -> RootAccess {
+    RootAccess {
+        root_type: "RootAccessProject".into(),
+        root_id: "p1".into(),
+        to: NODE.into(),
+        access,
+        item_type: None,
+    }
+}
+
+/// The application lets everybody run its own command. What that command
+/// runs inside is asked for the right of whoever called.
+#[tokio::test]
+async fn a_command_of_the_application_gives_no_access_for_a_caller_without_the_right() -> TestResult
+{
+    let f = fixture().await?;
+    for who in [Some("writer"), None] {
+        let mut caller = connect(&f, who).await?;
+        for take in [false, true] {
+            let refused = command(&mut caller, "ShareRootAccessProject", share(take)).await?;
+            assert!(refused.is_err(), "{who:?}: {refused:?}");
+        }
+    }
+    assert_eq!(f.network.changes(), Vec::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_of_the_application_gives_access_for_an_administrator() -> TestResult {
+    let f = fixture().await?;
+    let mut admin = connect(&f, Some("admin")).await?;
+    command(&mut admin, "ShareRootAccessProject", share(false)).await??;
+    command(&mut admin, "ShareRootAccessProject", share(true)).await??;
+    assert_eq!(
+        f.network.changes(),
+        [changed(Some(RootAccessKind::Write)), changed(None)]
+    );
+    Ok(())
+}
+
+fn by_the_server(server: &MykoServer, take: bool) -> Result<(), CommandError> {
+    let ctx = Arc::new(server.ctx());
+    let command =
+        |name: &str| CommandContext::new(name.into(), ctx.new_server_transaction(), ctx.clone());
+    let (root_type, root_id, to) = (
+        "RootAccessProject".to_owned(),
+        "p1".to_owned(),
+        NODE.to_owned(),
+    );
+    if take {
+        let take = RemoveRootAccess {
+            root_type,
+            root_id,
+            to,
+            item_type: None,
+        };
+        take.execute(command("RemoveRootAccess")).map(drop)
+    } else {
+        let give = GiveRootAccess {
+            root_type,
+            root_id,
+            to,
+            write: true,
+            item_type: None,
+        };
+        give.execute(command("GiveRootAccess")).map(drop)
+    }
+}
+
+/// A command that the server itself runs has no caller, and nobody is asked.
+#[tokio::test]
+async fn the_server_itself_gives_and_takes_access() -> TestResult {
+    let f = fixture().await?;
+    by_the_server(&f.server, false).map_err(|error| error.message)?;
+    by_the_server(&f.server, true).map_err(|error| error.message)?;
+    assert_eq!(
+        f.network.changes(),
+        [changed(Some(RootAccessKind::Write)), changed(None)]
+    );
+    Ok(())
+}
+
+/// Without permissions nobody can say who may administer them.
+#[tokio::test]
+async fn a_server_without_permissions_refuses_both() -> TestResult {
+    let server = MykoServer::builder().build();
+    let network = Arc::new(Recorded::default());
+    let joined: Arc<dyn Joined> = network.clone();
+    server.ctx().set_network(&joined);
+    server.ctx().set(&RootAccessProject {
+        id: "p1".into(),
+        name: "first".into(),
+    })?;
+    server.ctx().settle();
+    for take in [false, true] {
+        let refused = by_the_server(&server, take).map_err(|error| error.message);
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    assert_eq!(network.changes(), Vec::new());
     Ok(())
 }

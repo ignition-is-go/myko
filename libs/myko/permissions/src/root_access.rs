@@ -26,32 +26,37 @@
 //!
 //! Whoever may administer permissions. A grant of a root opens every type
 //! below it, also types that the caller may not read, so the right to write
-//! the row that is the root is not enough. The permissions of the server
-//! answer it as for every other change of a permission: an administrator
-//! may, and nobody who is not signed in, whatever the policy of the
-//! application says. A command of the server itself is not asked.
+//! the row that is the root is not enough. An administrator may, and nobody
+//! who is not signed in, whatever the policy of the application says.
 //!
-//! The permissions declare what these commands need, since they hold the
-//! types that stand for administration. On a server without them the
-//! server's own authorizer decides, as for any command.
+//! The commands ask that themselves, for whoever called first. So a command
+//! of an application that runs one of them is answered by the right of its
+//! caller, like every other change of a permission. A command that the
+//! server itself runs has no caller and is not asked.
+//!
+//! A server whose permissions are not attached refuses both.
 
-use std::sync::Arc;
-
-use crate::{
-    command::{CommandContext, CommandError, CommandHandler},
+use myko::command::CommandHandler;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use myko::{
+    command::{CommandContext, CommandError},
     core::capability::{RequestScoped, ServerScoped},
-    prelude::*,
     server::{RootAccess, RootAccessKind},
 };
 
-#[myko_report_output]
+use crate::model::PermissionGrant;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use crate::{commands::PermissionAdminOperation, runtime::Permissions};
+
+#[myko::myko_report_output]
 pub struct RootAccessChanged {
     pub root_type: String,
     pub root_id: String,
 }
 
 /// Gives a node access to a root of this server.
-#[myko_command(RootAccessChanged)]
+#[myko::myko_command(RootAccessChanged)]
+#[myko_scope(PermissionGrant, write)]
 pub struct GiveRootAccess {
     /// The type of the row that is the root.
     pub root_type: String,
@@ -68,7 +73,8 @@ pub struct GiveRootAccess {
 /// Takes away what [`GiveRootAccess`] gave with the same `to` and
 /// `item_type`. What was copied until then stays with whoever copied it, and
 /// nothing more is.
-#[myko_command(RootAccessChanged)]
+#[myko::myko_command(RootAccessChanged)]
+#[myko_scope(PermissionGrant, delete)]
 pub struct RemoveRootAccess {
     pub root_type: String,
     pub root_id: String,
@@ -76,17 +82,28 @@ pub struct RemoveRootAccess {
     pub item_type: Option<String>,
 }
 
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+inventory::submit! { PermissionAdminOperation { operation: stringify!(GiveRootAccess) } }
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+inventory::submit! { PermissionAdminOperation { operation: stringify!(RemoveRootAccess) } }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn change(
     ctx: &CommandContext,
     command: &str,
+    arguments: Result<myko::serde_json::Value, myko::serde_json::Error>,
     change: RootAccess,
 ) -> Result<RootAccessChanged, CommandError> {
     let failure = |why: String| CommandError::new(ctx.tx().to_owned(), command.to_owned(), why);
     let server = ctx.__server_ctx();
+    let arguments = arguments.map_err(|error| failure(error.to_string()))?;
+    Permissions::for_context(server)
+        .and_then(|permissions| permissions.authorize_root_access(&ctx.req, command, &arguments))
+        .map_err(|error| failure(error.to_string()))?;
     let (ty, id) = (&change.root_type, &change.root_id);
     let stored = server.registry.get(ty);
     stored
-        .and_then(|rows| rows.get_value(&Arc::from(&**id)))
+        .and_then(|rows| rows.get_value(&std::sync::Arc::from(&**id)))
         .ok_or_else(|| failure(format!("{ty} not found: {id}")))?;
     let network = server
         .network()
@@ -99,7 +116,9 @@ fn change(
 }
 
 impl CommandHandler for GiveRootAccess {
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     fn execute(self, ctx: CommandContext) -> Result<RootAccessChanged, CommandError> {
+        let arguments = myko::serde_json::to_value(&self);
         let access = if self.write {
             RootAccessKind::Write
         } else {
@@ -108,6 +127,7 @@ impl CommandHandler for GiveRootAccess {
         change(
             &ctx,
             "GiveRootAccess",
+            arguments,
             RootAccess {
                 root_type: self.root_type,
                 root_id: self.root_id,
@@ -120,10 +140,13 @@ impl CommandHandler for GiveRootAccess {
 }
 
 impl CommandHandler for RemoveRootAccess {
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     fn execute(self, ctx: CommandContext) -> Result<RootAccessChanged, CommandError> {
+        let arguments = myko::serde_json::to_value(&self);
         change(
             &ctx,
             "RemoveRootAccess",
+            arguments,
             RootAccess {
                 root_type: self.root_type,
                 root_id: self.root_id,

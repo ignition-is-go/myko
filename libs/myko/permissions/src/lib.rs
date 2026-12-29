@@ -23,6 +23,7 @@ pub mod model;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[allow(deprecated)]
 mod operator;
+mod root_access;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[allow(deprecated)]
 mod runtime;
@@ -46,6 +47,9 @@ pub use commands::{
     UpsertPermissionRoleArgs, UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
 };
 pub use error::{PermissionError, PermissionResult};
+pub use root_access::{
+    GiveRootAccess, GiveRootAccessArgs, RemoveRootAccess, RemoveRootAccessArgs, RootAccessChanged,
+};
 
 /// The entity types that hold persisted permissions. A host keeps them on a
 /// durable persister, or grants are lost at restart.

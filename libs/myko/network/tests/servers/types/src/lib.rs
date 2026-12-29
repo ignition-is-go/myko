@@ -19,12 +19,14 @@ use std::{
 
 use myko::{
     command::{CommandContext, CommandHandler as _, CommandHandlerRegistration},
-    entities::access::{GiveRootAccess, RemoveRootAccess},
     prelude::ToValue as _,
     request::RequestContext,
     server::MykoServerContext,
 };
 use myko_node_store::NodeStore;
+use myko_permissions::{
+    CredentialScopeMode, GiveRootAccess, MemoryPermissionStorage, Permissions, RemoveRootAccess,
+};
 use myko_server::MykoServer;
 use serde_json::{Value, json};
 
@@ -212,6 +214,11 @@ fn serve(folder: PathBuf) -> Result<(), Failure> {
             .with_network(myko_network::Network::from_env()?)
             .build(),
     );
+    // Access to a root is given through the permissions, as in a service. The
+    // asks of the test are the server's own, so nobody is asked for a right.
+    let storage = Arc::new(MemoryPermissionStorage::new());
+    let permissions = Permissions::new(storage, CredentialScopeMode::LocalGrants);
+    permissions.attach(Arc::new(server.ctx()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

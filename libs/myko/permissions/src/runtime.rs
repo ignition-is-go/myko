@@ -646,6 +646,29 @@ impl Permissions {
         Ok(policy)
     }
 
+    /// Whether whoever called may give or take access to a root. A request
+    /// of the server itself has no caller and is not asked.
+    pub(crate) fn authorize_root_access(
+        &self,
+        request: &RequestContext,
+        operation: &str,
+        arguments: &Value,
+    ) -> PermissionResult<()> {
+        let Some(session) = request.auth.as_ref() else {
+            return Ok(());
+        };
+        let identity = session.identity().ok_or(PermissionError::Unauthorized)?;
+        session.check().map_err(|_| PermissionError::Unauthorized)?;
+        let input = AuthorizationRequest::Execute {
+            kind: OperationKind::Command,
+            operation,
+            arguments,
+        };
+        ScopedAuthorizer::new(Arc::new(self.policy(self.effective()?)))
+            .authorize(identity, input)
+            .map_err(|_| PermissionError::Unauthorized)
+    }
+
     /// The effective policy from live entity queries or the configured external storage.
     /// # Errors
     /// Returns an error while storage is unavailable or invalid.

@@ -10769,6 +10769,7 @@ dependencies = [
  "myko",
  "myko-network",
  "myko-node-store",
+ "myko-permissions",
  "myko-server",
  "serde",
  "serde_json",

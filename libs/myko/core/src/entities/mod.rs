@@ -1,4 +1,3 @@
-pub mod access;
 pub mod client;
 #[cfg(feature = "demo")]
 pub mod demo;
