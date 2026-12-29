@@ -24,16 +24,22 @@
 //!
 //! # Who may call them
 //!
-//! Whoever may write the row that is the root. The write gate answers it, as
-//! for a write of that row: an administrator may, and so may a person with a
-//! grant to write the row. A person who cannot read the row is told that it
-//! is not there. A command of the server itself is not asked.
+//! Whoever may administer permissions. A grant of a root opens every type
+//! below it, also types that the caller may not read, so the right to write
+//! the row that is the root is not enough. The permissions of the server
+//! answer it as for every other change of a permission: an administrator
+//! may, and nobody who is not signed in, whatever the policy of the
+//! application says. A command of the server itself is not asked.
+//!
+//! The permissions declare what these commands need, since they hold the
+//! types that stand for administration. On a server without them the
+//! server's own authorizer decides, as for any command.
 
 use std::sync::Arc;
 
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
-    core::capability::{EventPublishing, RequestScoped, ServerScoped},
+    core::capability::{RequestScoped, ServerScoped},
     prelude::*,
     server::{RootAccess, RootAccessKind},
 };
@@ -79,12 +85,9 @@ fn change(
     let server = ctx.__server_ctx();
     let (ty, id) = (&change.root_type, &change.root_id);
     let stored = server.registry.get(ty);
-    let row = stored
+    stored
         .and_then(|rows| rows.get_value(&Arc::from(&**id)))
         .ok_or_else(|| failure(format!("{ty} not found: {id}")))?;
-    server
-        .may_write_row(ctx.__write_authority(), &row)
-        .map_err(|denied| failure(denied.to_string()))?;
     let network = server
         .network()
         .ok_or_else(|| failure("this server is not joined to a network".to_owned()))?;

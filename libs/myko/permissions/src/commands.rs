@@ -145,3 +145,31 @@ fn command_error(ctx: &CommandContext, error: impl std::fmt::Display) -> Command
         error.to_string(),
     )
 }
+
+/// Giving and taking access to a root is administration of permissions: a
+/// grant of a root opens every type below it. The two commands are myko's own
+/// and cannot name the types of this crate, so what they need is declared
+/// here.
+macro_rules! root_access_command {
+    ($command:ident, $action:ident) => {
+        // Names the type, so that a command that is renamed does not leave
+        // its scope behind.
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: Option<myko::entities::access::$command> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        myko::submit! {
+            myko::auth::OperationScopeRegistration {
+                kind: myko::auth::OperationKind::Command,
+                operation: stringify!($command),
+                scopes: &[myko::auth::EntityScope {
+                    entity_type: <PermissionGrant as myko::item::Eventable>::ENTITY_NAME_STATIC,
+                    action: myko::auth::EntityAction::$action,
+                }],
+            }
+        }
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        inventory::submit! { PermissionAdminOperation { operation: stringify!($command) } }
+    };
+}
+root_access_command!(GiveRootAccess, Write);
+root_access_command!(RemoveRootAccess, Delete);

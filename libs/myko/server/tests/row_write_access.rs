@@ -203,44 +203,6 @@ async fn generated_setters_and_deletes_are_refused_on_rows_the_caller_cannot_edi
     Ok(())
 }
 
-/// Access to a root is changed by whoever may write the row that is the root.
-/// This server is joined to no network, so a caller who passes the gate is
-/// told that, and one who does not is told what the gate says.
-#[tokio::test]
-async fn access_to_a_root_is_changed_only_by_who_may_write_its_row() -> TestResult {
-    let f = fixture().await?;
-    let to = "ed25519:0000000000000000000000000000000000000000000000000000000000000000";
-    let give =
-        |root: &str| json!({ "rootType": "RlProject", "rootId": root, "to": to, "write": true });
-    let remove = |root: &str| json!({ "rootType": "RlProject", "rootId": root, "to": to });
-    // dana reads `b` and cannot edit it.
-    let mut dana = connect(&f, "dana").await?;
-    refused_as_forbidden(command(&mut dana, "GiveRootAccess", give("b")).await?);
-    refused_as_forbidden(command(&mut dana, "RemoveRootAccess", remove("b")).await?);
-    // alice cannot read `b`: the refusal does not reveal it.
-    let mut alice = connect(&f, "alice").await?;
-    refused_as_missing(command(&mut alice, "GiveRootAccess", give("b")).await?, "b");
-    refused_as_missing(
-        command(&mut alice, "RemoveRootAccess", remove("b")).await?,
-        "b",
-    );
-    refused_as_missing(
-        command(&mut alice, "GiveRootAccess", give("none")).await?,
-        "none",
-    );
-    // Who may write the row passes the gate: alice on `a`, and an administrator.
-    let mut admin = connect(&f, "admin").await?;
-    for result in [
-        command(&mut alice, "GiveRootAccess", give("a")).await?,
-        command(&mut alice, "RemoveRootAccess", remove("a")).await?,
-        command(&mut admin, "GiveRootAccess", give("b")).await?,
-    ] {
-        let message = result.expect_err("no network");
-        assert!(message.contains("not joined to a network"), "{message}");
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn allowed_writes_succeed() -> TestResult {
     let f = fixture().await?;

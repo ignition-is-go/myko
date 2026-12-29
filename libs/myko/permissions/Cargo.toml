@@ -79,6 +79,10 @@ name = "row_access"
 required-features = ["server"]
 
 [[test]]
+name = "root_access"
+required-features = ["server"]
+
+[[test]]
 name = "superadmin"
 required-features = ["server"]
 
