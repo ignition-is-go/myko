@@ -392,3 +392,62 @@ async fn reads_with_an_oauth_server_see_only_readable_rows() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_sparse_read_watches_only_its_candidates_ancestry() -> TestResult {
+    use myko::{hyphae::CellMap, query::readable, relationship::AncestryIndex};
+    use myko_auth::Content;
+
+    let f = fixture().await?;
+    let ctx = f.server.ctx();
+    let request = RequestContext::from_client("tx-alice".into(), "alice".into(), ctx.host_id)
+        .with_auth(Some(AuthSession::new(identity("alice")?, Arc::new(Policy))));
+    let contents = AncestryIndex::new(ctx.registry.clone())
+        .contents("RlScene")
+        .expect("scenes are protected");
+    let Content::Under(unrelated) = contents.get_value(&"b1".into()).expect("b1") else {
+        panic!("b1 belongs to project b");
+    };
+    let before = Arc::strong_count(&unrelated);
+    let candidates = CellMap::new();
+    let id: Arc<str> = "a1".into();
+    let scenes = ctx.registry.get_or_create("RlScene");
+    candidates.insert(id.clone(), scenes.get_value(&id).expect("a1"));
+    let visible = readable(
+        candidates.clone().lock(),
+        "RlScene",
+        &request.read_access(),
+        &ctx.registry,
+    );
+    assert!(visible.contains_key(&id));
+    // A per-query index of the whole ancestry map would retain b1 as well.
+    assert_eq!(Arc::strong_count(&unrelated), before);
+
+    // Only ancestry changes here. The query still holds the same candidate.
+    for project in ["b", "a"] {
+        ctx.set(&RlScene {
+            id: "a1".into(),
+            project_id: project.into(),
+            name: "moved".into(),
+        })?;
+        assert_eq!(visible.contains_key(&id), project == "a");
+    }
+    let replacement = scenes.get_value(&id).expect("updated a1");
+    candidates.insert(id.clone(), replacement.clone());
+    assert!(Arc::ptr_eq(
+        &visible.get_value(&id).expect("visible"),
+        &replacement
+    ));
+    candidates.remove(&id);
+    assert!(visible.is_empty());
+    // A candidate can arrive before its ancestry. It must stay hidden until
+    // that ancestry exists, and disappear immediately when it goes away.
+    scenes.remove(&id);
+    candidates.insert(id.clone(), replacement.clone());
+    assert!(visible.is_empty());
+    scenes.insert(id.clone(), replacement);
+    assert!(visible.contains_key(&id));
+    scenes.remove(&id);
+    assert!(visible.is_empty());
+    Ok(())
+}
