@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use hyphae::{CellMap, InnerJoinExt, MapQuery, SelectExt};
+use hyphae::{
+    CellMap, Gettable, InnerJoinExt, MapExt, MapQuery, Materialize, ProjectCellExt, SelectExt,
+};
 use myko_auth::{Access, AuthSession, EntityAction};
 
 use super::FilteredCellMap;
@@ -119,6 +121,29 @@ pub fn readable(
         return CellMap::new().lock();
     };
     let access = access.clone();
+    // A materialized join indexes the entire right side for every distinct query.
+    // Watch individual ancestry keys for selective queries, keeping the bulk join
+    // for broad reads where a reactive cell per row costs more. The initial sizes
+    // only choose a plan; both plans follow changes on either side.
+    let candidates = source.size().materialize().get();
+    if candidates <= contents.size().materialize().get() / 4 {
+        return source
+            .project_cell(move |id, row| {
+                let access = access.clone();
+                let id = id.clone();
+                let row = row.clone();
+                contents
+                    .get(&id)
+                    .materialize()
+                    .map(move |content| {
+                        let content = content.as_ref()?;
+                        row_allows_under(&access, EntityAction::Read, row.as_ref(), content)
+                            .then(|| (id.clone(), row.clone()))
+                    })
+                    .materialize()
+            })
+            .materialize();
+    }
     source
         .inner_join(contents)
         .select(move |(row, content)| {
